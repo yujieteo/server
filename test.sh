@@ -57,6 +57,12 @@ web_checks() {
 	t "web: no framing by others" has_header / "X-Frame-Options: SAMEORIGIN"
 	t "web: pages load only from this site" has_header / "Content-Security-Policy: default-src 'self'"
 	t "web: no page may run an inline script or style" not has_header / "Content-Security-Policy:.*unsafe-inline"
+	# Only the speed reader connects to another host, and only to arxiv.org. The site build makes that page, so on the server this needs it.
+	t "web: other pages connect only to this site" not has_header / "Content-Security-Policy:.*connect-src"
+	if [ ! -d /var/www/web ] || [ -f /var/www/web/site/speed-read/index.html ]; then
+		t "web: the speed reader may get a paper from arxiv.org" has_header /speed-read/ "Content-Security-Policy: default-src 'self'; connect-src 'self' https://arxiv.org;"
+		t "web: the speed reader may run no inline script or style" not has_header /speed-read/ "Content-Security-Policy:.*unsafe-inline"
+	fi
 	t "web: feed pages run no script" has_header /reading.html "Content-Security-Policy: default-src 'none'"
 	t "web: feed files may be reused for five minutes" has_header /reading.txt "Cache-Control: max-age=300, must-revalidate"
 	t "web: the feed manifest is served" has_header /feeds-manifest.json "Content-Type: application/json"
