@@ -55,7 +55,7 @@ run_testssl() {
 	local label=$1 json=$2 log=$3
 	shift 3
 	testssl.sh --openssl "${tmp}/openssl" --connect-timeout 10 --openssl-timeout 15 \
-		--quiet --warnings off --ip one "$@" --jsonfile-pretty "${json}" > "${log}" 2>&1 || :
+		--quiet --warnings off --ip one --jsonfile-pretty "${json}" "$@" > "${log}" 2>&1 || :
 	if clean "${json}"; then
 		echo "ok   ${label}"
 	else
