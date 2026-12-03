@@ -4,10 +4,37 @@ f=${SSH_ORIGINAL_COMMAND:-}
 [ "$f" = site ] || { echo "deploy: use 'site'" >&2; exit 1; }
 cd /var/www/web
 umask 022
+lock=/var/www/web/.deploy.lock
+mkdir "$lock" 2>/dev/null || { echo 'deploy: another deploy is running' >&2; exit 1; }
+cleanup() {
+	chmod -R u+rwX "$f.new" 2>/dev/null || :
+	rm -rf "$f.new"
+	rmdir "$lock" 2>/dev/null || :
+}
+trap cleanup EXIT HUP INT TERM
+chmod -R u+rwX "$f.new" "$f.old" 2>/dev/null || :
 rm -rf "$f.new" "$f.old"
 mkdir "$f.new"
 tar -xzf - -C "$f.new"
+# Make extracted directories traversable before checking for symlinks or special files.
+find "$f.new" -type d -exec chmod u+rwx {} +
+if [ -n "$(find "$f.new" ! -type f ! -type d)" ]; then
+	echo 'deploy: only regular files and folders are allowed' >&2
+	exit 1
+fi
+if [ ! -f "$f.new/index.html" ]; then
+	echo 'deploy: missing index.html' >&2
+	exit 1
+fi
 chmod -R u+w,go=rX "$f.new"
-[ ! -d "$f" ] || mv "$f" "$f.old"
-mv "$f.new" "$f"
+moved=0
+if [ -d "$f" ]; then
+	mv "$f" "$f.old"
+	moved=1
+fi
+if ! mv "$f.new" "$f"; then
+	[ "$moved" -eq 0 ] || mv "$f.old" "$f" || :
+	exit 1
+fi
+chmod -R u+rwX "$f.old" 2>/dev/null || :
 rm -rf "$f.old"
