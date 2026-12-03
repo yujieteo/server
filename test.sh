@@ -111,6 +111,12 @@ if [ "${1-}" = --outside ]; then
 	open "${web}" 443 2> /dev/null || finish
 	t "TLS: the certificate lasts 14 days or more" certificate_lasts "${web}:443"
 	t "TLS: version 1.2 is refused" not sh -c "openssl s_client -tls1_2 -connect ${web}:443 < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+	if openssl s_client -help 2>&1 | grep -q -- '-groups'; then
+		t "TLS: port 443 negotiates X25519MLKEM768" sh -c "openssl s_client -tls1_3 -groups X25519MLKEM768 -connect ${web}:443 -servername teoyujie.org < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+		t "TLS: port 443 refuses P-256-only key exchange" not sh -c "openssl s_client -tls1_3 -groups P-256 -connect ${web}:443 -servername teoyujie.org < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+	else
+		echo "SKIP TLS group checks: local openssl lacks -groups"
+	fi
 	# DANE senders check the key of the mail server against this record. Web and mail share the key.
 	tlsa_matches() {
 		key=$(openssl s_client -connect "${web}:443" -servername teoyujie.org < /dev/null 2> /dev/null |
@@ -187,6 +193,8 @@ t "live equals rendered: install.sh --check finds no drift" sh -c 'out=$(sh inst
 t "root's own crontab holds none of these jobs" not sh -c 'crontab -l | grep -q /usr/local/sbin'
 t "sshd: no root login" sh -c "sshd -T | grep -qix 'permitrootlogin no'"
 t "sshd: keys only" sh -c "sshd -T | grep -qix 'authenticationmethods publickey'"
+t "sshd: KexAlgorithms requires post-quantum hybrid" sh -c "sshd -T | awk '\$1 == \"kexalgorithms\" { ok = (\$2 ~ /^mlkem768x25519-sha256/ && \$2 !~ /ecdh-sha2-nistp256/ && \$2 !~ /(^|,)curve25519-sha256/) } END { exit !ok }'"
+t "sshd: Ciphers requires 256-bit AEAD" sh -c "sshd -T | grep -qix 'ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com'"
 t "sshd: deploy runs only deploy-only" sh -c "sshd -T -C user=deploy,host=x,addr=10.8.0.2 | grep -qix 'forcecommand /usr/local/sbin/deploy-only'"
 t "sshd: deploy gets no forwarding, terminal or rc file" is_eq 4 sh -c "sshd -T -C user=deploy,host=x,addr=10.8.0.2 | grep -ciE '^(allowtcpforwarding|allowagentforwarding|permittty|permituserrc) no$'"
 t "admin keys: VPN only" not grep -qv '^from="10.8.0.0/24" ssh-' "/home/${ADMIN_USER:?}/.ssh/authorized_keys"
@@ -295,7 +303,10 @@ t "mail: forwarded to the mailbox" forwarded "${mail_before}"
 t "mail: each listener for this server's own mail signs with DKIM" not sh -c "grep '^listen' /etc/mail/smtpd.conf | grep -v 'tag internet' | grep -qv dkimsign"
 t "mail: leaves only over checked TLS" grep -q '^action "outbound" relay srs tls$' /etc/mail/smtpd.conf
 t "mail: STARTTLS works with TLS 1.3" sh -c "openssl s_client -starttls smtp -tls1_3 -connect ${web}:25 < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+t "mail: STARTTLS negotiates X25519MLKEM768" sh -c "openssl s_client -starttls smtp -tls1_3 -groups X25519MLKEM768 -connect ${web}:25 < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
 t "mail: STARTTLS refuses TLS 1.2" not sh -c "openssl s_client -starttls smtp -tls1_2 -connect ${web}:25 < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+t "TLS: port 443 negotiates X25519MLKEM768" sh -c "openssl s_client -tls1_3 -groups X25519MLKEM768 -connect ${web}:443 -servername teoyujie.org < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
+t "TLS: port 443 refuses P-256-only key exchange" not sh -c "openssl s_client -tls1_3 -groups P-256 -connect ${web}:443 -servername teoyujie.org < /dev/null 2>&1 | grep -q 'Cipher is [A-Z]'"
 
 # A busy queue can log the alert mail some seconds later.
 alert_mails_exceed() {

@@ -5,6 +5,11 @@ AllowGroups wheel deploy
 AllowTcpForwarding no
 AllowAgentForwarding no
 
+# Require post-quantum hybrid key exchange and 256-bit AEAD ciphers (NSA PP-26-4956).
+# Prevents silent downgrades by client defaults such as macOS /etc/ssh/crypto.conf (^ecdh-sha2-nistp256).
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+
 # The deploy key already forces this command. This holds even if that key file changes.
 Match User deploy
 	ForceCommand /usr/local/sbin/deploy-only

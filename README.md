@@ -153,7 +153,7 @@ smtpd refuses connections from hosts with no reverse DNS, so less spam gets forw
 
 ## WireGuard clients
 
-In the WireGuard app, add an empty tunnel. The app generates the private key and shows the public key, which goes in `WG_PEERS` in `local.conf`.
+In the WireGuard app, add an empty tunnel. The app generates the private key and shows the public key, which goes in `WG_PEERS` in `local.conf` (`name:ip:pub`, or `name:ip:pub:psk` with a 32-byte base64 `PresharedKey` from `openssl rand -base64 32` for post-quantum HNDL defense).
 
 ```text
 [Interface]

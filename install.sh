@@ -65,10 +65,10 @@ for a in contact postmaster ${ALIASES-}; do echo "${a}@${d} ${FORWARD_TO}"; done
 	echo 'wgport 51820'
 	echo 'inet 10.8.0.1/24'
 	for p in ${WG_PEERS-}; do
-		IFS=: read -r name ip pub <<-EOF
+		IFS=: read -r name ip pub psk <<-EOF
 		${p}
 		EOF
-		echo "wgpeer ${pub} wgaip ${ip}/32 wgdescr ${name}"
+		echo "wgpeer ${pub} wgaip ${ip}/32${psk:+ wgpsk ${psk}} wgdescr ${name}"
 	done
 	echo up
 } | gen 640 /etc/hostname.wg0
@@ -136,9 +136,9 @@ folder "${ADMIN_USER}" 755 /var/www/files/f
 folder _dkimsign 700 /etc/mail/dkim
 ensure 'site folder' '[ -d /var/www/web/site ]' 'install -d -o deploy -m 755 /var/www/web/site'
 ensure 'TLS key and a one-day certificate, which acme-client replaces' "[ -e /etc/ssl/${d}.fullchain.pem ]" \
-	"(umask 077; openssl ecparam -genkey -name prime256v1 -out /etc/ssl/private/${d}.key) && openssl req -x509 -new -key /etc/ssl/private/${d}.key -days 1 -subj /CN=${d} -out /etc/ssl/${d}.fullchain.pem"
+	"(umask 077; openssl ecparam -genkey -name secp384r1 -out /etc/ssl/private/${d}.key) && openssl req -x509 -new -key /etc/ssl/private/${d}.key -days 1 -subj /CN=${d} -out /etc/ssl/${d}.fullchain.pem"
 ensure 'TLS key and a one-day certificate for Lattice, which acme-client replaces' "[ -e /etc/ssl/lattice.${d}.fullchain.pem ]" \
-	"(umask 077; openssl ecparam -genkey -name prime256v1 -out /etc/ssl/private/lattice.${d}.key) && openssl req -x509 -new -key /etc/ssl/private/lattice.${d}.key -days 1 -subj /CN=lattice.${d} -out /etc/ssl/lattice.${d}.fullchain.pem"
+	"(umask 077; openssl ecparam -genkey -name secp384r1 -out /etc/ssl/private/lattice.${d}.key) && openssl req -x509 -new -key /etc/ssl/private/lattice.${d}.key -days 1 -subj /CN=lattice.${d} -out /etc/ssl/lattice.${d}.fullchain.pem"
 ensure 'SRS key' '[ -e /etc/mail/srs.conf ]' '(umask 077; echo "srs key $(openssl rand -hex 32)" > /etc/mail/srs.conf)'
 ensure 'DKIM key' "[ -e ${dkim_key} ]" "(umask 077; openssl genrsa -out ${dkim_key} 2048 2> /dev/null) && chown _dkimsign ${dkim_key}"
 ensure 'empty DNS blocklist' '[ -e /var/unbound/etc/blocklist.conf ]' 'install -m 644 /dev/null /var/unbound/etc/blocklist.conf'
@@ -157,7 +157,7 @@ valid httpd -n -f "${t}/etc/httpd.conf"
 cp "${t}/etc/relayd.conf" "${w}/relayd.conf"
 for name in ${d} lattice.${d}; do
 	[ ! -e "/etc/ssl/${name}.fullchain.pem" ] || continue
-	(umask 077; openssl ecparam -genkey -name prime256v1 -out "${w}/${name}.key" 2> /dev/null)
+	(umask 077; openssl ecparam -genkey -name secp384r1 -out "${w}/${name}.key" 2> /dev/null)
 	openssl req -x509 -new -key "${w}/${name}.key" -days 1 -subj "/CN=${name}" -out "${w}/${name}.pem"
 	sed -i -e "s#/etc/ssl/${name}.fullchain.pem#${w}/${name}.pem#" -e "s#/etc/ssl/private/${name}.key#${w}/${name}.key#" "${w}/relayd.conf"
 done
