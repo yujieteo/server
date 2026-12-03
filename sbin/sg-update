@@ -364,3 +364,4 @@ my @listed = @items > $text_items ? @items[0 .. $text_items - 1] : @items;
 publish("$dir/singapore-policy-actionables.html", render_page($now, @top));
 publish("$dir/singapore-policy-actionables.xml", render_rss($now, @top));
 publish("$dir/singapore-policy-actionables.txt", render_text($now, $reach_fetched, @listed));
+write_manifest($dir, time);

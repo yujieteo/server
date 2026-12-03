@@ -25,12 +25,13 @@ jobs:
   outside:
     # The owner's desktop: a machine at home, not the server. It has no IPv6 route, so the IPv6 checks print SKIP.
     runs-on: [self-hosted, desktop]
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Outside checks (plus full scan on manual dispatch)
+        timeout-minutes: 15
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/cache
         run: |

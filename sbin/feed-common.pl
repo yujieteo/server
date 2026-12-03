@@ -1,25 +1,31 @@
 use strict;
 use warnings;
+use Digest::SHA qw(sha256_hex);
+use Fcntl qw(:flock);
+use POSIX qw(strftime);
 use OpenBSD::Pledge;
 use OpenBSD::Unveil;
 
-# Shared by feed-update, edmw-update and sg-update. Each loads it from its own folder.
+# Shared by feed-update, edmw-update, forum-update and sg-update. Each loads it from its own folder.
 
 (my $job = $0) =~ s{.*/}{};
 umask 022;
 open my $null, '>', '/dev/null' or die "$job: /dev/null: $!\n";
 
+our $ftp_bin = '/usr/bin/ftp';
+our $max_fetch_bytes = 10 << 20;
+
 # A job reads text from outside, so it gets the least it needs: its own folder,
-# and ftp to fetch with. The promises come from ktrace runs of the three jobs.
+# and ftp to fetch with. The promises come from ktrace runs of the jobs.
 sub confine {
 	my ($folder) = @_;
 	unveil($folder, 'rwc') && unveil('/usr/bin/ftp', 'x') && unveil() or die "$job: unveil: $!\n";
-	pledge(qw(rpath wpath cpath proc exec)) or die "$job: pledge: $!\n";
+	pledge(qw(rpath wpath cpath flock proc exec)) or die "$job: pledge: $!\n";
 }
 
 # Called after the last fetch and before any parsing: from here the job can run no program.
 sub fetched {
-	pledge(qw(rpath wpath cpath)) or die "$job: pledge: $!\n";
+	pledge(qw(rpath wpath cpath flock)) or die "$job: pledge: $!\n";
 }
 
 sub slurp {
@@ -99,27 +105,75 @@ sub field {
 
 sub publish {
 	my ($path, $content) = @_;
-	my $temporary = "$path.new";
+	my $temporary = "$path.new.$$";
 	open my $file, '>', $temporary or die "$job: $temporary: $!\n";
-	print {$file} $content or die "$job: write: $!\n";
-	close $file or die "$job: close: $!\n";
-	rename $temporary, $path or die "$job: rename: $!\n";
+	if (!print({$file} $content) || !close($file)) {
+		my $err = $!;
+		close $file;
+		unlink $temporary;
+		die "$job: write $temporary: $err\n";
+	}
+	if (!rename $temporary, $path) {
+		my $err = $!;
+		unlink $temporary;
+		die "$job: rename $temporary: $err\n";
+	}
+}
+
+# The manifest lets an agent ask once whether any text file changed. It lists what is in the folder now.
+sub write_manifest {
+	my ($folder, $now) = @_;
+	$now //= time;
+	open my $lock, '>', "$folder/.manifest.lock" or die "$job: $folder/.manifest.lock: $!\n";
+	flock($lock, LOCK_EX) or die "$job: flock: $!\n";
+	my @manifest;
+	for my $name (qw(reading.txt forecasters.txt singapore-policy-actionables.txt)) {
+		my $content = slurp("$folder/$name");
+		next if $content eq '';
+		push @manifest, sprintf('{"path": "/%s", "bytes": %d, "sha256": "%s"}', $name, length $content, sha256_hex($content));
+	}
+	publish("$folder/feeds-manifest.json", sprintf(qq{{"built_at": "%s", "files": [%s]}\n}, strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $now), join(', ', @manifest)));
+	close $lock;
 }
 
 # Runs ftp with no shell, so no part of an address can become a command.
+# Caps response size and total duration so a hostile or stalled upstream cannot exhaust RAM or hang cron.
 sub fetch_url {
-	my ($url, $wait) = @_;
+	my ($url, $wait, $timeout) = @_;
+	$wait ||= 20;
+	$timeout ||= $wait * 3;
 	my $pid = open my $out, '-|';
 	die "$job: fork: $!\n" unless defined $pid;
 	if (!$pid) {
 		open STDERR, '>&', $null;
-		exec '/usr/bin/ftp', '-MV', '-w', $wait, '-U', 'teoyujie-feed/1.0', '-o', '-', $url;
+		exec $ftp_bin, '-MV', '-w', $wait, '-U', 'teoyujie-feed/1.0', '-o', '-', $url;
 		exit 127;
 	}
-	local $/;
-	my $text = <$out>;
+	binmode $out;
+	my ($text, $aborted) = ('', 0);
+	my $ok = eval {
+		local $SIG{ALRM} = sub { die "timeout\n" };
+		alarm $timeout;
+		while (1) {
+			my $got = read $out, my $chunk, 65536;
+			last if !defined $got || $got == 0;
+			if (length($text) + $got > $max_fetch_bytes) {
+				$aborted = 1;
+				last;
+			}
+			$text .= $chunk;
+		}
+		alarm 0;
+		1;
+	};
+	alarm 0;
+	if (!$ok || $aborted) {
+		kill 'KILL', $pid;
+		close $out;
+		return '';
+	}
 	close $out;
-	return $? == 0 ? $text // '' : '';
+	return $? == 0 ? $text : '';
 }
 
 # Reads notes that agents wrote, from the text of a file the site deploy brings.

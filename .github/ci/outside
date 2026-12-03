@@ -24,16 +24,50 @@ t 'DNSSEC: the TLSA record is signed from the root' validated TLSA "_25._tcp.${d
 nmap -Pn -sT -p- -T4 -oG "${tmp}/nmap" "${d}" > /dev/null
 ports=$(sed -n 's/.*Ports: //p' "${tmp}/nmap" | tr ',' '\n' | awk -F/ '{ gsub(/ /, "", $1); print $1 "/" $2 }' | sort -n | tr '\n' ' ')
 t "nmap: of all TCP ports only 25, 80 and 443 are open (${ports})" test "${ports}" = '25/open 80/open 443/open '
+# testssl.sh probes OpenSSL s_client options without -connect, which defaults to localhost:4433.
+# On a runner with IPAddressDeny=localhost those probes drop silently (~4 min each). Redirect them to invalid.:1.
+real_openssl=$(command -v openssl)
+cat > "${tmp}/openssl" <<EOF
+#!/usr/bin/env bash
+if [[ \${1-} == s_client ]]; then
+	has_target=0
+	for arg in "\${@:2}"; do
+		case \${arg} in
+		-connect | -help | --help) has_target=1; break ;;
+		esac
+	done
+	if [[ \${has_target} -eq 0 ]]; then
+		shift
+		exec "${real_openssl}" s_client -connect invalid.:1 "\$@"
+	fi
+fi
+exec "${real_openssl}" "\$@"
+EOF
+chmod +x "${tmp}/openssl"
 # Any finding of MEDIUM or worse fails. Only the four groups that open fewer than 60 connections run. pf blocks a
 # host for 15 minutes when it holds 500 connections, and a closed one still counts until its state ends a minute or two later.
 severe() { jq -r '.scanResult[] | .[] | arrays | .[] | select(.severity == "MEDIUM" or .severity == "HIGH" or .severity == "CRITICAL") | .id' "$1" | tr '\n' ' '; }
-clean() { [ -s "$1" ] && [ -z "$(severe "$1")" ]; }
-testssl.sh --quiet --warnings off --ip one -p -S -P -U --jsonfile-pretty "${tmp}/443.json" "${d}:443" > /dev/null 2>&1
-t "testssl.sh: port 443 has no finding of MEDIUM or worse $(severe "${tmp}/443.json")" clean "${tmp}/443.json"
+clean() {
+	local found
+	[ -s "$1" ] && found=$(severe "$1" 2>/dev/null) && [ -z "${found}" ]
+}
+run_testssl() {
+	local label=$1 json=$2 log=$3
+	shift 3
+	testssl.sh --openssl "${tmp}/openssl" --connect-timeout 10 --openssl-timeout 15 \
+		--quiet --warnings off --ip one "$@" --jsonfile-pretty "${json}" > "${log}" 2>&1 || :
+	if clean "${json}"; then
+		echo "ok   ${label}"
+	else
+		echo "FAIL ${label} $(severe "${json}" 2>/dev/null || :)"
+		cat "${log}"
+		failed=1
+	fi
+}
+run_testssl 'testssl.sh: port 443 has no finding of MEDIUM or worse' "${tmp}/443.json" "${tmp}/443.log" -p -S -P -U "${d}:443"
 # smtpd closes the connection of a host with no reverse DNS before TLS starts.
 if printf 'QUIT\r\n' | nc -w 8 "${d}" 25 | grep -q '^220 '; then
-	testssl.sh --quiet --warnings off --ip one -t smtp -p -S -P -U --jsonfile-pretty "${tmp}/25.json" "${d}:25" > /dev/null 2>&1
-	t "testssl.sh: port 25 has no finding of MEDIUM or worse $(severe "${tmp}/25.json")" clean "${tmp}/25.json"
+	run_testssl 'testssl.sh: port 25 has no finding of MEDIUM or worse' "${tmp}/25.json" "${tmp}/25.log" -t smtp -p -S -P -U "${d}:25"
 else
 	echo 'SKIP testssl.sh port 25: this machine has no reverse DNS, so the server closes before TLS'
 fi

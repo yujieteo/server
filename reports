@@ -6,7 +6,7 @@
 It prints each failure, and each address that sent mail as teoyujie.org but is not this server.
 It exits 1 when it prints any. The server's addresses come from DNS when it runs.
 """
-import gzip, io, ipaddress, json, subprocess, sys, zipfile
+import gzip, io, ipaddress, json, subprocess, sys, zipfile, zlib
 import xml.etree.ElementTree as ET
 
 DOMAIN = 'teoyujie.org'
@@ -19,19 +19,30 @@ def server_addresses():
     return {ipaddress.ip_address(line) for line in out.split()}
 
 
-def unpack(name, data, depth=0):
+def unpack(name, data, depth=0, budget=None):
     """Yield (name, text) for each report in a file."""
+    if budget is None:
+        budget = [LIMIT]
     if len(data) > LIMIT:
         raise ValueError('larger than 50 MB')
     if depth > 8:
         raise ValueError('archive nested too deeply')
     if data[:2] == b'\x1f\x8b':
-        yield from unpack(name, gzip.GzipFile(fileobj=io.BytesIO(data)).read(LIMIT + 1), depth + 1)
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+            chunk = gz.read(budget[0] + 1)
+        if len(chunk) > budget[0]:
+            raise ValueError('larger than 50 MB')
+        budget[0] -= len(chunk)
+        yield from unpack(name, chunk, depth + 1, budget)
     elif data[:4] == b'PK\x03\x04':
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             for member in z.infolist():
                 with z.open(member) as f:
-                    yield from unpack(f'{name}:{member.filename}', f.read(LIMIT + 1), depth + 1)
+                    chunk = f.read(budget[0] + 1)
+                if len(chunk) > budget[0]:
+                    raise ValueError('larger than 50 MB')
+                budget[0] -= len(chunk)
+                yield from unpack(f'{name}:{member.filename}', chunk, depth + 1, budget)
     else:
         yield name, data
 
@@ -97,7 +108,7 @@ def main(paths):
                 for line in lines:
                     print(f'{line}    [{name}]')
                     found += 1
-        except (ValueError, KeyError, AttributeError, ET.ParseError, zipfile.BadZipFile, OSError) as e:
+        except (ValueError, KeyError, AttributeError, TypeError, EOFError, zlib.error, ET.ParseError, zipfile.BadZipFile, OSError) as e:
             print(f'unreadable: {path}: {e}')
             found += 1
     print(f'{reports} reports, {found} findings; this server is {", ".join(sorted(map(str, ours)))}')

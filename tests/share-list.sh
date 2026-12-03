@@ -54,3 +54,36 @@ if [ "$actual" != "$expected" ]; then
     exit 1
 fi
 printf '%s\n' 'share --list: dated and permanent fixtures passed'
+
+# Dotfile uploads (including .keep) must be prefixed with '_' so they cannot hide or disable expiry.
+mkdir -p "$tmp/upload" "$tmp/upload-bin"
+printf '%s\n' 'secret' > "$tmp/upload/.keep"
+printf '%s\n' 'env' > "$tmp/upload/.env"
+printf '%s\n' 'doc' > "$tmp/upload/report.pdf"
+
+cat > "$tmp/upload-bin/date" <<'EOF'
+#!/bin/sh
+printf '%s\n' '2026-12-03T00:00:00Z'
+EOF
+cat > "$tmp/upload-bin/openssl" <<'EOF'
+#!/bin/sh
+printf '%s\n' '0123456789abcdef0123456789abcdef'
+EOF
+cat > "$tmp/upload-bin/ssh" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = test@10.8.0.1 ] || exit 1
+printf '%s\n' "$2" >> "$SHARE_UPLOAD_LOG"
+cat > /dev/null
+EOF
+chmod +x "$tmp/upload-bin/date" "$tmp/upload-bin/openssl" "$tmp/upload-bin/ssh"
+
+url_keep=$(SHARE_UPLOAD_LOG="$tmp/upload.log" PATH="$tmp/upload-bin:$PATH" sh "$tmp/share" "$tmp/upload/.keep")
+[ "$url_keep" = 'https://teoyujie.org/f/0123456789abcdef0123456789abcdef/_.keep' ]
+url_env=$(SHARE_UPLOAD_LOG="$tmp/upload.log" PATH="$tmp/upload-bin:$PATH" sh "$tmp/share" "$tmp/upload/.env")
+[ "$url_env" = 'https://teoyujie.org/f/0123456789abcdef0123456789abcdef/_.env' ]
+url_doc=$(SHARE_UPLOAD_LOG="$tmp/upload.log" PATH="$tmp/upload-bin:$PATH" sh "$tmp/share" "$tmp/upload/report.pdf")
+[ "$url_doc" = 'https://teoyujie.org/f/0123456789abcdef0123456789abcdef/report.pdf' ]
+! grep -q '/\.keep ' "$tmp/upload.log"
+grep -q '/_\.keep ' "$tmp/upload.log"
+printf '%s\n' 'share upload: dotfile prefixing passed'
