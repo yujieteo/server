@@ -88,6 +88,15 @@ my ($open_before) = grep { /\tconsultation\t/ } @before;
 my ($open_after) = grep { /\tREACH\tconsultation\t/ } split /\n/, output('txt');
 is($open_after, $open_before, 'open ranking and text row unchanged on fallback');
 
+my $third = timegm(0, 10, 0, 19, 11, 2026);
+run_job($third, 1, 0);
+check_reach_date('2026-12-19 SGT', 'subsequent successful REACH fetch');
+is((stat "$out/sg-cache/reach")[9], $third, 'second successful fetch advances REACH cache date');
+
+# Reset back to $first/$second state for render-only and unknown-timestamp checks.
+utime $first, $first, "$out/sg-cache/reach" or die $!;
+utime $second, $second, "$out/sg-cache/fetched" or die $!;
+
 my $txt = "$out/singapore-policy-actionables.txt";
 utime 0, 0, $txt or die $!;
 run_job($second, 0, 1);
