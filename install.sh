@@ -8,6 +8,9 @@ case ${check} in '' | --check) ;; *) echo 'usage: sh install.sh [--check]' >&2; 
 [ "$(id -u)" -eq 0 ] || { echo 'install.sh needs root.' >&2; exit 1; }
 . ./local.conf
 : "${ADMIN_USER:?local.conf needs ADMIN_USER}" "${FORWARD_TO:?local.conf needs FORWARD_TO}"
+: "${ADMIN_KEY:?local.conf needs ADMIN_KEY}" "${DEPLOY_KEY:?local.conf needs DEPLOY_KEY}"
+[ -n "$(printf '%s\n' "${ADMIN_KEY}" | sed '/^[[:space:]]*$/d')" ] || { echo 'local.conf needs ADMIN_KEY' >&2; exit 1; }
+[ -n "$(printf '%s\n' "${DEPLOY_KEY}" | sed '/^[[:space:]]*$/d')" ] || { echo 'local.conf needs DEPLOY_KEY' >&2; exit 1; }
 d=teoyujie.org
 dkim_key=$(sed -n 's/.* -k \([^" ]*\).*/\1/p' etc/smtpd.conf)
 umask 022
@@ -40,8 +43,11 @@ while read -r mode source target; do put "${mode}" "etc/${source}" "${target}"; 
 640 hostname.vio0 /etc/hostname.vio0
 EOF
 echo "${d}" | gen 644 /etc/myname
-printf '%s\n' "${ADMIN_KEY-}" | sed '/^[[:space:]]*$/d; s#^[[:space:]]*#from="10.8.0.0/24" #' | gen 644 "/home/${ADMIN_USER}/.ssh/authorized_keys"
-echo "from=\"10.8.0.0/24\",restrict,command=\"/usr/local/sbin/deploy-only\" ${DEPLOY_KEY-}" | gen 644 /home/deploy/.ssh/authorized_keys
+printf '%s\n' "${ADMIN_KEY}" | sed '/^[[:space:]]*$/d; s#^[[:space:]]*#from="10.8.0.0/24" #' | gen 644 "/home/${ADMIN_USER}/.ssh/authorized_keys"
+[ -s "${t}/home/${ADMIN_USER}/.ssh/authorized_keys" ] || { echo 'local.conf needs ADMIN_KEY' >&2; exit 1; }
+deploy_key=$(printf '%s\n' "${DEPLOY_KEY}" | sed '/^[[:space:]]*$/d; q')
+[ -n "${deploy_key}" ] || { echo 'local.conf needs DEPLOY_KEY' >&2; exit 1; }
+echo "from=\"10.8.0.0/24\",restrict,command=\"/usr/local/sbin/deploy-only\" ${deploy_key}" | gen 644 /home/deploy/.ssh/authorized_keys
 for a in contact postmaster ${ALIASES-}; do echo "${a}@${d} ${FORWARD_TO}"; done | gen 644 /etc/mail/virtual
 {
 	sed '/^# BEGIN teoyujie.org/,/^# END teoyujie.org/d' /etc/mail/aliases
@@ -102,7 +108,7 @@ fi
 # A change of WireGuard over SSH would cut the session that makes it.
 # An install stops here, before ensure makes anything. A check goes on, to show the whole plan.
 wg=0
-if grep -qx /etc/hostname.wg0 "${w}/changed" && [ -e /etc/hostname.wg0 ]; then
+if [ -e /etc/hostname.wg0 ] && ! cmp -s /etc/hostname.wg0 "${t}/etc/hostname.wg0"; then
 	case $(tty || :) in /dev/ttyC* | /dev/console) wg=1 ;; *) wg=3; echo 'The WireGuard peers would change. Run install.sh on the console of the server.' ;; esac
 fi
 [ "${wg}" -ne 3 ] || [ -n "${check}" ] || exit 3
@@ -140,11 +146,10 @@ ensure 'DNSSEC root key' '[ -e /var/unbound/db/root.key ]' 'unbound-anchor; chow
 ensure 'httpd, relayd, smtpd and unbound start at boot' '[ "$(rcctl ls on | grep -cxE "httpd|relayd|smtpd|unbound")" -eq 4 ]' 'rcctl enable httpd relayd smtpd unbound'
 ensure 'process accounting on: it marks a program that breaks its pledge or its unveil' 'rcctl ls on | grep -qx accounting' 'rcctl enable accounting && accton /var/account/acct'
 
-[ -s "${w}/changed" ] || echo 'No drift.'
-
 # The staged configs must load before any of them is copied.
+bad=0
 valid() {
-	"$@" > "${w}/out" 2>&1 || { echo "config check failed: $*"; cat "${w}/out"; [ -n "${check}" ] || exit 1; }
+	"$@" > "${w}/out" 2>&1 || { echo "config check failed: $*"; cat "${w}/out"; bad=1; [ -n "${check}" ] || exit 1; }
 }
 valid sshd -t -f "${t}/etc/ssh/sshd_config"
 valid httpd -n -f "${t}/etc/httpd.conf"
@@ -163,6 +168,10 @@ valid smtpd -n -f "${w}/smtpd.conf"
 valid unbound-checkconf "${t}/var/unbound/etc/unbound.conf"
 valid acme-client -n -f "${t}/etc/acme-client.conf"
 valid pfctl -nf "${t}/etc/pf.conf"
+if [ "${bad}" -ne 0 ]; then
+	exit 1
+fi
+[ -s "${w}/changed" ] || echo 'No drift.'
 [ "${wg}" -ne 3 ] || exit 3
 [ -z "${check}" ] || exit 0
 

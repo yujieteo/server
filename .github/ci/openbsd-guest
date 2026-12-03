@@ -17,9 +17,10 @@ prepare() {
 	id admin > /dev/null 2>&1 || useradd -m -G wheel -s /bin/ksh -p "$(echo ci | encrypt)" admin
 }
 no_drift() {
-	sh install.sh --check > /tmp/check.out 2>&1
+	rc=0
+	sh install.sh --check > /tmp/check.out 2>&1 || rc=$?
 	cat /tmp/check.out
-	! grep -q 'config check failed' /tmp/check.out && [ "$(tail -n 1 /tmp/check.out)" = 'No drift.' ]
+	[ "${rc}" -eq 0 ] && [ "$(cat /tmp/check.out)" = 'No drift.' ]
 }
 prints() {
 	for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "${f}"; done
@@ -61,7 +62,7 @@ test)
 	# The desktop's address on a loopback interface, with a stand-in for the Lattice gateway.
 	ifconfig lo1 create 2> /dev/null; ifconfig lo1 inet 10.8.0.4/32
 	pgrep -qf gateway-stand-in || perl .github/ci/gateway-stand-in 10.8.0.4 18490 > /dev/null 2>&1 &
-	for job in feed-update edmw-update sg-update; do su -s /bin/sh _feed -c "/usr/local/sbin/${job}" > /dev/null 2>&1; done
+	for job in forum-update feed-update edmw-update sg-update; do su -s /bin/sh _feed -c "/usr/local/sbin/${job}" > /dev/null 2>&1; done
 	got=$(fails)
 	cat /tmp/test.out
 	echo "Checks that cannot run in a guest: ${cannot_run}"
