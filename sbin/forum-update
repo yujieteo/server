@@ -1,0 +1,600 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use POSIX qw(strftime);
+use Time::Local qw(timegm);
+use JSON::PP ();
+use IO::Uncompress::Gunzip ();
+use FindBin;
+require "$FindBin::Bin/feed-common.pl";
+
+# Runs four times a day. Each run picks the best new comment of each forum, by that forum's own
+# votes where it has them, and writes one RSS file per forum. feed-update reads those files.
+# A forum that fails keeps its old file, and health-check reports a file that stays old.
+
+my $feed = $ARGV[0] // '/var/www/feed';
+my $folder = "$feed/forums";
+my $state_file = "$folder/state";
+my $site = 'https://teoyujie.org';
+
+my $hour = 3600;
+my $day = 24 * $hour;
+my $pause = 2;
+my $picks_per_run = 1;
+my $picks_kept = 7 * $day;
+my $min_characters = 80;
+my $excerpt_length = 600;
+my $headline_length = 90;
+our $max_uncompressed = 10 << 20;
+
+# The Stack Exchange API sends gzip whatever the request says.
+# Stream-cap decompression so a gzip bomb cannot exhaust RAM on a 1 GB host.
+my $json = JSON::PP->new->utf8;
+sub decoded {
+	my ($body) = @_;
+	if ($body =~ /^\x1f\x8b/) {
+		my $gz = IO::Uncompress::Gunzip->new(\$body, MultiStream => 1, Transparent => 0) or return undef;
+		my $plain = '';
+		while (1) {
+			my $got = $gz->read(my $chunk, 65536);
+			return undef if !defined $got || $got < 0;
+			last if $got == 0;
+			return undef if length($plain) + $got > $max_uncompressed;
+			$plain .= $chunk;
+		}
+		return undef unless $gz->eof;
+		$gz->close or return undef;
+		$body = $plain;
+	}
+	return eval { $json->decode($body) };
+}
+
+# The modules load every part they need here, while the job can still read their files.
+{
+	my $packed = '';
+	IO::Compress::Gzip::gzip(\'{"a":["é😀",1.5e3,true,null]}', \$packed) if eval { require IO::Compress::Gzip; 1 };
+	decoded($packed) if $packed ne '';
+	eval { $json->decode('{"a":["é😀",1.5e3,true,null]}') };
+}
+
+sub text {
+	my ($html) = @_;
+	1 while $html =~ s/<blockquote\b(?:(?!<blockquote\b).)*?<\/blockquote>/ /gis;
+	$html =~ s/<(script|style|iframe)\b.*?<\/\1>/ /gis;
+	$html =~ s/<\/?(?:p|br|div|li|pre|h\d)\b[^>]*>/ /gi;
+	$html =~ s/<[^>]*>//g;
+	$html = unescaped($html);
+	$html =~ s/[\x00-\x1f]/ /g;
+	$html =~ s/\s+/ /g;
+	$html =~ s/^ | $//g;
+	return $html;
+}
+
+# For text that is not HTML: a less-than sign or an ampersand in it is not markup.
+sub unmarked {
+	my ($raw) = @_;
+	$raw =~ s/&/&amp;/g;
+	$raw =~ s/</&lt;/g;
+	return text($raw);
+}
+
+# JSON::PP gives strings of characters. Every other part of the job works on UTF-8 bytes.
+sub bytes {
+	my ($value) = @_;
+	return '' unless defined $value && !ref $value;
+	my $copy = "$value";
+	utf8::encode($copy);
+	return $copy;
+}
+
+sub number {
+	my ($value) = @_;
+	return defined $value && !ref $value && $value =~ /^-?\d+(?:\.\d+)?$/ ? $value + 0 : 0;
+}
+
+sub items_of {
+	my ($data, @path) = @_;
+	for my $key (@path) {
+		return () unless ref $data eq 'HASH';
+		$data = $data->{$key};
+	}
+	return ref $data eq 'ARRAY' ? grep { ref $_ eq 'HASH' } @$data : ();
+}
+
+my %months;
+@months{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = (0 .. 11);
+
+sub epoch {
+	my ($text) = @_;
+	my ($day_of, $month, $year, $hours, $minutes, $seconds, $zone);
+	if ($text =~ /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?/) {
+		($year, $month, $day_of, $hours, $minutes, $seconds, $zone) = ($1, $2 - 1, $3, $4, $5, $6, $7);
+	} elsif ($text =~ /(\d{1,2}) ([A-Z][a-z]{2}) (\d{4}) (\d\d):(\d\d)(?::(\d\d))?\s*([+-]\d{4})?/) {
+		return undef unless defined $months{$2};
+		($day_of, $month, $year, $hours, $minutes, $seconds, $zone) = ($1, $months{$2}, $3, $4, $5, $6 // 0, $7);
+	} else {
+		return undef;
+	}
+	my $time = eval { timegm($seconds, $minutes, $hours, $day_of, $month, $year) };
+	return undef unless defined $time;
+	$time -= ($1 eq '-' ? -1 : 1) * ($2 * 3600 + $3 * 60) if defined $zone && $zone =~ /^([+-])(\d\d):?(\d\d)$/;
+	return $time;
+}
+
+sub iso {
+	my ($time) = @_;
+	return strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $time);
+}
+
+# Requests an hour apart share an address, so a run that starts twice asks for the same thing.
+sub on_the_hour {
+	my ($time) = @_;
+	return $time - $time % $hour;
+}
+
+sub query {
+	my ($text) = @_;
+	$text =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ge;
+	return $text;
+}
+
+# A post with no thread gets its first words as the title.
+sub opening {
+	my ($body) = @_;
+	(my $start = $body) =~ s{https?://\S+}{}g;
+	$start =~ s/\s+/ /g;
+	$start =~ s/^ | $//g;
+	return excerpt($start, $headline_length);
+}
+
+# --- The forums. Each has the addresses to fetch and a reader of what comes back. ---
+# A reader returns two lists: comments, each with author, thread, link, date, score and body,
+# and the lines to save for the next run. It returns nothing when the forum did not load.
+# min_score is the fewest votes a pick may have, and window is how old a comment may be.
+# Votes come slowly on some forums, so their windows are a week.
+
+# A saved filter of the API: it names the fields of an answer that the job reads, and no others.
+my $stack_filter = '!INbA32rPlI6oEgEgV9fyK_ZFoY1s1';
+
+sub stack_exchange {
+	my ($key, $name, $api_site, $min_score, $days) = @_;
+	return {
+		key => $key, name => $name, min_score => $min_score, window => $days * $day,
+		urls => sub {
+			my ($now) = @_;
+			return 'https://api.stackexchange.com/2.3/answers?order=desc&sort=votes&pagesize=20&site=' . $api_site
+				. '&fromdate=' . on_the_hour($now - $days * $day) . '&filter=' . query($stack_filter);
+		},
+		read => sub {
+			my ($now, $pages) = @_;
+			my $data = decoded($pages->[0]) or return;
+			return unless ref $data eq 'HASH' && ref $data->{items} eq 'ARRAY';
+			my @comments;
+			for my $answer (items_of($data, 'items')) {
+				push @comments, {
+					author => unescaped(bytes(ref $answer->{owner} eq 'HASH' ? $answer->{owner}{display_name} : '')),
+					thread => unescaped(bytes($answer->{title})), link => bytes($answer->{link}),
+					date => number($answer->{creation_date}), score => number($answer->{score}), body => text(bytes($answer->{body})),
+				};
+			}
+			return (\@comments, []);
+		},
+	};
+}
+
+sub zulip {
+	my ($key, $name, $host, $min_score) = @_;
+	return {
+		key => $key, name => $name, min_score => $min_score, window => 3 * $day,
+		urls => sub {
+			return "https://$host/json/messages?anchor=newest&num_before=1000&num_after=0&apply_markdown=false&narrow="
+				. query('[{"operator":"channels","operand":"web-public"}]');
+		},
+		read => sub {
+			my ($now, $pages) = @_;
+			my $data = decoded($pages->[0]) or return;
+			return unless ref $data eq 'HASH' && ref $data->{messages} eq 'ARRAY';
+			my @comments;
+			for my $message (items_of($data, 'messages')) {
+				my ($stream, $id) = (number($message->{stream_id}), number($message->{id}));
+				next unless $stream && $id;
+				my $topic = bytes($message->{subject});
+				# Zulip writes a topic into an address as percent-encoding with a dot for the percent sign.
+				(my $encoded = $topic) =~ s/([^A-Za-z0-9_~-])/sprintf('.%02X', ord $1)/ge;
+				my $body = bytes($message->{content});
+				# A reply that quotes starts with the name of the person quoted, a link and the quoted text.
+				$body =~ s/\@_?\*\*[^*]+\*\*\s*\[said\]\([^)]*\):?/ /g;
+				$body =~ s/```+quote\b.*?```+/ /gs;
+				$body =~ s/^>.*$/ /gm;
+				$body =~ s/\@_?\*\*([^|*]+)(?:\|\d+)?\*\*/$1/g;
+				$body =~ s/\[([^\]]*)\]\([^)]*\)/$1/g;
+				$body =~ s/[`*]+//g;
+				push @comments, {
+					author => bytes($message->{sender_full_name}),
+					thread => bytes($message->{display_recipient}) . ' > ' . $topic,
+					link => "https://$host/#narrow/channel/$stream/topic/$encoded/near/$id",
+					date => number($message->{timestamp}),
+					score => ref $message->{reactions} eq 'ARRAY' ? scalar @{ $message->{reactions} } : 0,
+					body => unmarked($body),
+				};
+			}
+			return (\@comments, []);
+		},
+	};
+}
+
+# Mastodon ids hold the time: milliseconds since 1970, shifted left by 16 bits.
+my @mathstodon_hours = (8, 14, 20, 26, 32);
+
+my @forums = (
+	stack_exchange('mathoverflow', 'MathOverflow', 'mathoverflow.net', 15, 7),
+	stack_exchange('cstheory', 'Theoretical Computer Science', 'cstheory', 6, 14),
+	stack_exchange('stats', 'Cross Validated', 'stats', 8, 7),
+	stack_exchange('physics', 'Physics Stack Exchange', 'physics', 10, 7),
+	{
+		# Almost nobody uses the like button there, so the pick is a reply by the author of the blog.
+		key => 'tao', name => "Terence Tao's blog", min_score => 3, window => 7 * $day,
+		urls => sub { 'https://public-api.wordpress.com/rest/v1.1/sites/terrytao.wordpress.com/comments/?number=100&fields=ID,type,author,date,URL,like_count,post,content' },
+		read => sub {
+			my ($now, $pages) = @_;
+			my $data = decoded($pages->[0]) or return;
+			return unless ref $data eq 'HASH' && ref $data->{comments} eq 'ARRAY';
+			my @comments;
+			for my $comment (items_of($data, 'comments')) {
+				next unless bytes($comment->{type}) eq 'comment';
+				my $author = bytes(ref $comment->{author} eq 'HASH' ? $comment->{author}{name} : '');
+				push @comments, {
+					author => $author, thread => unescaped(bytes(ref $comment->{post} eq 'HASH' ? $comment->{post}{title} : '')),
+					link => bytes($comment->{URL}), date => epoch(bytes($comment->{date})),
+					score => number($comment->{like_count}) + ($author eq 'Terence Tao' ? 100 : 0), body => text(bytes($comment->{content})),
+				};
+			}
+			return (\@comments, []);
+		},
+	},
+	{
+		# The list of posts comes first. The comments of a post are read on later runs, once readers have voted.
+		key => 'acx', name => 'Astral Codex Ten', min_score => 6, window => 6 * $day,
+		urls => sub {
+			my ($now, $saved) = @_;
+			my @posts = grep { ($_->[0] // '') =~ /^\d+$/ && ($_->[2] // '') =~ /^\d+$/ && $_->[2] >= $now - 5 * $day } @$saved;
+			@posts = (sort { $b->[2] <=> $a->[2] } @posts)[0 .. 3];
+			return ('https://www.astralcodexten.com/api/v1/archive?sort=new&limit=12',
+				map { "https://www.astralcodexten.com/api/v1/post/$_->[0]/comments?token=&all_comments=true&sort=best_first" } grep { defined } @posts);
+		},
+		read => sub {
+			my ($now, $pages, $saved) = @_;
+			my $archive = decoded($pages->[0]) or return;
+			my @listed = ref $archive eq 'ARRAY' ? grep { ref $_ eq 'HASH' } @$archive : items_of($archive, 'posts');
+			return unless @listed;
+			my @next;
+			for my $post (@listed) {
+				my ($id, $slug, $date) = (bytes($post->{id}), bytes($post->{slug}), epoch(bytes($post->{post_date})));
+				next unless $id =~ /^\d+$/ && $slug =~ /^[a-z0-9-]+$/ && defined $date && bytes($post->{audience}) eq 'everyone';
+				push @next, [$id, $slug, $date, bytes($post->{title})];
+			}
+			my %post = map { $_->[0] => $_ } grep { ($_->[0] // '') =~ /^\d+$/ && ($_->[1] // '') =~ /^[a-z0-9-]+$/ && defined $_->[3] } @$saved;
+			my @comments;
+			for my $page (@$pages[1 .. $#$pages]) {
+				my $data = decoded($page) or next;
+				my @queue = items_of($data, 'comments');
+				while (my $comment = shift @queue) {
+					push @queue, items_of($comment, 'children');
+					my $about = $post{ bytes($comment->{post_id}) } or next;
+					my $id = bytes($comment->{id});
+					next unless $id =~ /^\d+$/ && !$comment->{deleted};
+					push @comments, {
+						author => bytes($comment->{name}), thread => $about->[3],
+						link => "https://www.astralcodexten.com/p/$about->[1]/comment/$id",
+						date => epoch(bytes($comment->{date})), score => number($comment->{reaction_count}), body => text(bytes($comment->{body})),
+					};
+				}
+			}
+			return (\@comments, \@next);
+		},
+	},
+	{
+		# The feed has no votes, so the pick is the longest reply by the author of the blog.
+		key => 'shtetl', name => 'Shtetl-Optimized', min_score => 300, window => 2 * $day,
+		urls => sub { 'https://scottaaronson.blog/?feed=comments-rss2' },
+		read => sub {
+			my ($now, $pages) = @_;
+			return unless $pages->[0] =~ /<rss\b/;
+			my @comments;
+			while ($pages->[0] =~ /<item>(.*?)<\/item>/gs) {
+				my $block = $1;
+				my $author = text(cdata(field($block, 'dc:creator')));
+				next unless $author eq 'Scott';
+				my $title = text(cdata(field($block, 'title')));
+				$title =~ s/^Comment on //;
+				$title =~ s/ by \Q$author\E$//;
+				my $body = text(cdata(field($block, 'content:encoded')) || cdata(field($block, 'description')));
+				push @comments, {
+					author => 'Scott Aaronson', thread => $title, link => text(field($block, 'link')),
+					date => epoch(text(field($block, 'pubDate'))), score => length $body, body => $body,
+				};
+			}
+			return (\@comments, []);
+		},
+	},
+	zulip('lean-zulip', 'Lean Zulip', 'leanprover.zulipchat.com', 6),
+	zulip('category-theory-zulip', 'Category Theory Zulip', 'categorytheory.zulipchat.com', 3),
+	{
+		# This view of the feed holds the quick takes with the most votes since the given day, best first.
+		key => 'ea-forum', name => 'EA Forum', min_score => 1, window => 3 * $day,
+		urls => sub {
+			my ($now) = @_;
+			return 'https://forum.effectivealtruism.org/feed.xml?type=comments&view=topShortform&after=' . query(iso(on_the_hour($now - 3 * $day)));
+		},
+		read => sub {
+			my ($now, $pages) = @_;
+			return unless $pages->[0] =~ /<rss\b/;
+			my (@comments, $place);
+			$place = 0;
+			while ($pages->[0] =~ /<item>(.*?)<\/item>/gs) {
+				my $block = $1;
+				my $title = text(cdata(field($block, 'title')));
+				$title =~ s/^Comment on //;
+				(my $body = text(cdata(field($block, 'description')))) =~ s/\s*Discuss$//;
+				push @comments, {
+					author => text(cdata(field($block, 'dc:creator'))), thread => $title, link => text(field($block, 'link')),
+					date => epoch(text(field($block, 'pubDate'))), score => 1000 - $place++, body => $body,
+				};
+			}
+			return (\@comments, []);
+		},
+	},
+	{
+		key => 'alignment-forum', name => 'AI Alignment Forum', min_score => 10, window => 7 * $day,
+		urls => sub {
+			my ($now) = @_;
+			my $after = iso(on_the_hour($now - 7 * $day));
+			return 'https://www.alignmentforum.org/graphql?query=' . query(qq[{comments(input:{terms:{view:"recentComments",sortBy:"top",after:"$after",limit:20}}){results{_id baseScore postedAt pageUrl user{displayName} post{title} htmlBody}}}]);
+		},
+		read => sub {
+			my ($now, $pages) = @_;
+			my $data = decoded($pages->[0]) or return;
+			return unless ref $data eq 'HASH' && ref $data->{data} eq 'HASH' && ref $data->{data}{comments} eq 'HASH';
+			my @comments;
+			for my $comment (items_of($data, 'data', 'comments', 'results')) {
+				push @comments, {
+					author => bytes(ref $comment->{user} eq 'HASH' ? $comment->{user}{displayName} : ''),
+					thread => bytes(ref $comment->{post} eq 'HASH' ? $comment->{post}{title} : ''),
+					link => bytes($comment->{pageUrl}), date => epoch(bytes($comment->{postedAt})),
+					score => number($comment->{baseScore}), body => text(bytes($comment->{htmlBody})),
+				};
+			}
+			return (\@comments, []);
+		},
+	},
+	# Lobsters and Data Secrets Lox are left out: the robots.txt file of each forbids all automated reading.
+	{
+		key => 'mathstodon', name => 'Mathstodon', min_score => 15, window => 2 * $day,
+		urls => sub {
+			my ($now) = @_;
+			return map { 'https://mathstodon.xyz/api/v1/timelines/public?local=true&limit=40&max_id=' . (on_the_hour($now - $_ * $hour) * 1000 * 65536) } @mathstodon_hours;
+		},
+		read => sub {
+			my ($now, $pages) = @_;
+			my (@comments, $loaded);
+			for my $page (@$pages) {
+				my $list = decoded($page);
+				next unless ref $list eq 'ARRAY';
+				$loaded = 1;
+				for my $post (grep { ref $_ eq 'HASH' } @$list) {
+					next if bytes($post->{spoiler_text}) ne '' || $post->{sensitive} || bytes($post->{language}) ne 'en';
+					my $body = text(bytes($post->{content}));
+					push @comments, {
+						author => bytes(ref $post->{account} eq 'HASH' ? $post->{account}{display_name} || $post->{account}{acct} : ''),
+						thread => opening($body), link => bytes($post->{url}), date => epoch(bytes($post->{created_at})),
+						score => number($post->{favourites_count}), body => $body,
+					};
+				}
+			}
+			return unless $loaded;
+			return (\@comments, []);
+		},
+	},
+	{
+		# The #MathSky feed of Bluesky: posts about mathematics, gathered by a feed that a user runs.
+		key => 'bluesky', name => 'Bluesky', min_score => 15, window => 3 * $day,
+		urls => sub { 'https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed?limit=100&feed=' . query('at://did:plc:l72uci4styb4jucsgcrrj5ap/app.bsky.feed.generator/aaaa7a47hvldi') },
+		read => sub {
+			my ($now, $pages) = @_;
+			my $data = decoded($pages->[0]) or return;
+			return unless ref $data eq 'HASH' && ref $data->{feed} eq 'ARRAY';
+			my @comments;
+			for my $entry (items_of($data, 'feed')) {
+				# A pinned post or a repost carries a reason. Only a post in its own right is a candidate.
+				next if $entry->{reason};
+				my ($post, $record) = ($entry->{post}, ref $entry->{post} eq 'HASH' ? $entry->{post}{record} : undef);
+				next unless ref $record eq 'HASH' && ref $post->{author} eq 'HASH';
+				my $handle = bytes($post->{author}{handle});
+				my ($key) = bytes($post->{uri}) =~ m{/app\.bsky\.feed\.post/([a-z0-9]+)$};
+				next unless defined $key && $handle =~ /^[A-Za-z0-9.-]+$/;
+				my $body = unmarked(bytes($record->{text}));
+				push @comments, {
+					author => bytes($post->{author}{displayName}) || $handle, thread => opening($body),
+					link => "https://bsky.app/profile/$handle/post/$key", date => epoch(bytes($record->{createdAt})),
+					score => number($post->{likeCount}), body => $body,
+				};
+			}
+			return (\@comments, []);
+		},
+	},
+	{
+		# The search lists the markets people trade most now. Their comments are read on the next run.
+		key => 'manifold', name => 'Manifold', min_score => 5, window => 7 * $day,
+		urls => sub {
+			my ($now, $saved) = @_;
+			my @markets = grep { ($_->[0] // '') =~ /^[A-Za-z0-9]{6,40}$/ } @$saved;
+			return ('https://api.manifold.markets/v0/search-markets?sort=score&filter=open&limit=10',
+				map { "https://api.manifold.markets/v0/comments?contractId=$_->[0]&limit=100" } grep { defined } @markets[0 .. 4]);
+		},
+		read => sub {
+			my ($now, $pages, $saved) = @_;
+			my $list = decoded($pages->[0]) or return;
+			return unless ref $list eq 'ARRAY';
+			my @next;
+			for my $market (grep { ref $_ eq 'HASH' } @$list) {
+				my ($id, $creator, $slug) = map { bytes($market->{$_}) } qw(id creatorUsername slug);
+				push @next, [$id, $creator, $slug] if $id =~ /^[A-Za-z0-9]{6,40}$/ && $creator =~ /^[A-Za-z0-9_-]+$/ && $slug =~ /^[A-Za-z0-9-]+$/;
+			}
+			my %market = map { $_->[0] => $_ } grep { defined $_->[0] && ($_->[1] // '') =~ /^[A-Za-z0-9_-]+$/ && ($_->[2] // '') =~ /^[A-Za-z0-9-]+$/ } @$saved;
+			my @comments;
+			for my $page (@$pages[1 .. $#$pages]) {
+				my $found = decoded($page);
+				next unless ref $found eq 'ARRAY';
+				for my $comment (grep { ref $_ eq 'HASH' } @$found) {
+					my $about = $market{ bytes($comment->{contractId}) } or next;
+					my $id = bytes($comment->{id});
+					next unless $id =~ /^[A-Za-z0-9]+$/ && bytes($comment->{visibility}) eq 'public';
+					# The text is a tree of nodes. The words are in the nodes named text.
+					my (@words, @queue);
+					@queue = ($comment->{content});
+					while (defined(my $node = shift @queue)) {
+						next unless ref $node eq 'HASH';
+						push @words, bytes($node->{text}) if defined $node->{text};
+						push @words, ' ' if bytes($node->{type}) eq 'paragraph';
+						unshift @queue, @{ $node->{content} } if ref $node->{content} eq 'ARRAY';
+					}
+					push @comments, {
+						author => bytes($comment->{userName}), thread => bytes($comment->{contractQuestion}),
+						link => "https://manifold.markets/$about->[1]/$about->[2]#$id", date => int(number($comment->{createdTime}) / 1000),
+						score => number($comment->{likes}), body => unmarked(join('', @words)),
+					};
+				}
+			}
+			return (\@comments, \@next);
+		},
+	},
+);
+
+sub cdata {
+	my ($text) = @_;
+	$text =~ s/<!\[CDATA\[(.*?)\]\]>/$1/gs;
+	return $text;
+}
+
+# --- Saved state: for each forum, what to read next time, and the picks of the past week. ---
+
+sub clean {
+	my ($text) = @_;
+	$text = valid($text // '');
+	$text =~ s/[\x00-\x1f]/ /g;
+	return $text;
+}
+
+sub read_state {
+	my (%next, %picks);
+	open my $file, '<', $state_file or return (\%next, \%picks);
+	while (my $line = <$file>) {
+		chomp $line;
+		my ($type, $key, @fields) = split /\t/, $line, -1;
+		next unless defined $key && $key =~ /^[a-z0-9-]+$/;
+		if ($type eq 'next') {
+			push @{ $next{$key} }, \@fields;
+		} elsif ($type eq 'pick') {
+			# A damaged line would put text where the job sorts by number.
+			next unless @fields == 5 && !grep { !/^\d+$/ } @fields[0, 1];
+			my %row;
+			@row{qw(picked date link title description)} = @fields;
+			push @{ $picks{$key} }, \%row;
+		}
+	}
+	close $file;
+	return (\%next, \%picks);
+}
+
+sub write_state {
+	my ($next, $picks) = @_;
+	my $content = '';
+	for my $key (sort keys %$next) {
+		$content .= join("\t", 'next', $key, map { clean($_) } @$_) . "\n" for @{ $next->{$key} };
+	}
+	for my $key (sort keys %$picks) {
+		$content .= join("\t", 'pick', $key, map { clean($_) } @$_{qw(picked date link title description)}) . "\n" for @{ $picks->{$key} };
+	}
+	publish($state_file, $content);
+}
+
+sub render {
+	my ($now, $forum, @picks) = @_;
+	my $format = '%a, %d %b %Y %H:%M:%S GMT';
+	my $built = strftime($format, gmtime $now);
+	my $name = escaped($forum->{name});
+	my $body = '';
+	for my $pick (@picks) {
+		my ($link, $title, $description) = map { escaped($_) } @$pick{qw(link title description)};
+		my $date = strftime($format, gmtime $pick->{date});
+		$body .= qq{<item><title>$title</title><link>$link</link><guid isPermaLink="true">$link</guid><pubDate>$date</pubDate><description>$description</description></item>\n};
+	}
+	return <<"EOF";
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>$name: the best new comments</title>
+<link>$site/reading.html</link>
+<description>Comments from $name, chosen four times a day for the reading feed of teoyujie.org.</description>
+<lastBuildDate>$built</lastBuildDate>
+$body</channel></rss>
+EOF
+}
+
+sub choose {
+	my ($now, $forum, $comments, $previous) = @_;
+	my %used = map { $_->{link} => 1 } @$previous;
+	my @picks;
+	for my $comment (sort { $b->{score} <=> $a->{score} || $b->{date} <=> $a->{date} } grep { defined $_->{date} } @$comments) {
+		next if $comment->{score} < $forum->{min_score};
+		next if $comment->{date} < $now - $forum->{window} || $comment->{date} > $now;
+		next if $used{ $comment->{link} }++ || $comment->{link} !~ m{^https://\S{1,2000}$};
+		my ($author, $thread) = map { headline(clean($_) =~ s/"/'/gr) } @$comment{qw(author thread)};
+		next if $author eq '' || $thread eq '';
+		next if length($comment->{body} =~ s{https?://\S+|@\S+}{}gr) < $min_characters;
+		# The date of a pick is the time it was picked. A comment that took a week to earn its votes
+		# would otherwise start far down the reading list, where nobody sees it.
+		push @picks, {
+			picked => $now, date => $now, link => $comment->{link},
+			title => qq{New comment by $author in "$thread"},
+			description => excerpt($comment->{body}, $excerpt_length),
+		};
+		last if @picks == $picks_per_run;
+	}
+	return @picks;
+}
+
+my $now = time;
+confine($feed);
+mkdir $folder unless -d $folder;
+my ($saved, $picks) = read_state();
+
+# Every fetch comes first. With the texts in memory the job gives up ftp, and only then reads them.
+my ($last_host, %pages) = ('');
+for my $forum (@forums) {
+	for my $url ($forum->{urls}->($now, $saved->{ $forum->{key} } // [])) {
+		my ($host) = $url =~ m{^https://([^/]+)/};
+		sleep $pause if $host eq $last_host;
+		$last_host = $host;
+		push @{ $pages{ $forum->{key} } }, fetch_url($url, 30);
+	}
+}
+fetched();
+
+my $loaded = 0;
+for my $forum (@forums) {
+	my $key = $forum->{key};
+	my @previous = grep { $_->{picked} >= $now - $picks_kept } @{ $picks->{$key} // [] };
+	my ($comments, $next) = $forum->{read}->($now, $pages{$key}, $saved->{$key} // []);
+	if (!$comments) {
+		# The forum did not load: its file, its picks and its list for the next run stay as they are.
+		$picks->{$key} = \@previous;
+		next;
+	}
+	$loaded++;
+	$saved->{$key} = $next;
+	my @all = (choose($now, $forum, $comments, \@previous), @previous);
+	$picks->{$key} = \@all;
+	publish("$folder/$key.xml", render($now, $forum, @all));
+}
+write_state($saved, $picks);
+die "forum-update: no forum loaded\n" unless $loaded;

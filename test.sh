@@ -119,6 +119,45 @@ if [ "${1-}" = --outside ]; then
 	}
 	t "DNS: the TLSA record matches the TLS key" tlsa_matches
 	web_checks
+	# Every text feed listed in /feeds-manifest.json must match the served bytes and SHA-256.
+	manifest_matches() {
+		mtmp=$(mktemp -d)
+		rc=0
+		printf 'GET /feeds-manifest.json HTTP/1.0\r\nHost: teoyujie.org\r\n\r\n' |
+			openssl s_client -quiet -connect "${web}:443" -servername teoyujie.org 2> /dev/null |
+			awk 'body { print } !body && ($0 == "" || $0 == "\r") { body = 1 }' > "${mtmp}/manifest.json"
+		awk '
+			{
+				s = $0
+				while (match(s, /"path"[[:space:]]*:[[:space:]]*"[^"]+"[[:space:]]*,[[:space:]]*"bytes"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*"sha256"[[:space:]]*:[[:space:]]*"[0-9a-f]{64}"/)) {
+					m = substr(s, RSTART, RLENGTH)
+					p = m; sub(/.*"path"[[:space:]]*:[[:space:]]*"/, "", p); sub(/".*/, "", p)
+					b = m; sub(/.*"bytes"[[:space:]]*:[[:space:]]*/, "", b); sub(/[^0-9].*/, "", b)
+					h = m; sub(/.*"sha256"[[:space:]]*:[[:space:]]*"/, "", h); sub(/".*/, "", h)
+					print p, b, h
+					s = substr(s, RSTART + RLENGTH)
+				}
+			}' "${mtmp}/manifest.json" > "${mtmp}/entries"
+		if [ ! -s "${mtmp}/entries" ]; then
+			rm -rf "${mtmp}"
+			return 1
+		fi
+		while read -r mpath want_bytes want_sha; do
+			case ${mpath} in /*) ;; *) rc=1; break ;; esac
+			printf 'GET %s HTTP/1.0\r\nHost: teoyujie.org\r\n\r\n' "${mpath}" |
+				openssl s_client -quiet -connect "${web}:443" -servername teoyujie.org 2> /dev/null |
+				awk 'body { print } !body && ($0 == "" || $0 == "\r") { body = 1 }' > "${mtmp}/body"
+			got_bytes=$(wc -c < "${mtmp}/body" | tr -d ' ')
+			got_sha=$(openssl dgst -sha256 "${mtmp}/body" | sed 's/.* //')
+			if [ "${got_bytes}" != "${want_bytes}" ] || [ "${got_sha}" != "${want_sha}" ]; then
+				rc=1
+				break
+			fi
+		done < "${mtmp}/entries"
+		rm -rf "${mtmp}"
+		return "${rc}"
+	}
+	t "web: the feed manifest bytes and SHA-256 match the served files" manifest_matches
 	# health-check writes the time it ran and the mail it could not send. Mail cannot report its own failure.
 	health_is_good() {
 		# shellcheck disable=SC2046
@@ -144,7 +183,7 @@ as() {
 	su -s /bin/sh "${user}" -c "$*"
 }
 
-t "live equals rendered: install.sh --check finds no drift" sh -c 'sh install.sh --check | grep -qx "No drift."'
+t "live equals rendered: install.sh --check finds no drift" sh -c 'out=$(sh install.sh --check) && [ "${out}" = "No drift." ]'
 t "root's own crontab holds none of these jobs" not sh -c 'crontab -l | grep -q /usr/local/sbin'
 t "sshd: no root login" sh -c "sshd -T | grep -qix 'permitrootlogin no'"
 t "sshd: keys only" sh -c "sshd -T | grep -qix 'authenticationmethods publickey'"
@@ -311,17 +350,35 @@ start=$(blocked_packets)
 logged_before=$(logged_packets)
 t "pf: the internet reaches only the public services on the public addresses" pf_public_only
 t "pf: the flood table exists" pfctl -t flood -T show
+# By address: confined users without DNS must not pass a blocked lookup off as a blocked connection.
+internet=$(host -t A cdn.openbsd.org | awk '/has address/ { print $4; exit }')
 t "pf: the feed user reaches HTTPS" as _feed 'nc -z -w 8 cdn.openbsd.org 443'
+t "pf: the feed user reaches loopback DNS" as _feed 'nc -z -w 3 127.0.0.1 53'
 t "pf: the feed user reaches no other port" blocked _feed cdn.openbsd.org 80
 t "pf: the feed user reaches no VPN peer" blocked _feed 10.8.0.2 22
-t "pf: the web server user reaches nothing" blocked www cdn.openbsd.org 443
+t "pf: the feed user reaches no loopback mail" blocked _feed 127.0.0.1 25
+t "pf: the feed user reaches no loopback web" blocked _feed 127.0.0.1 8080
+t "pf: the web server user reaches nothing" blocked www "${internet}" 443
+t "pf: the web server user reaches no loopback mail" blocked www 127.0.0.1 25
+t "pf: the web server user reaches no loopback DNS" blocked www 127.0.0.1 53
+t "pf: the web server user reaches no loopback web" blocked www 127.0.0.1 8080
 t "pf: the mail user reaches only mail servers" blocked _smtpd cdn.openbsd.org 443
+t "pf: the mail user reaches loopback DNS" as _smtpd 'nc -z -w 3 127.0.0.1 53'
+t "pf: the mail user reaches no loopback mail" blocked _smtpd 127.0.0.1 25
+t "pf: the mail user reaches no loopback web" blocked _smtpd 127.0.0.1 8080
+t "pf: relayd reaches httpd on loopback" as _relayd 'nc -z -w 3 127.0.0.1 8080'
 t "pf: relayd reaches no other VPN peer" blocked _relayd 10.8.0.2 22
-# By address: relayd may not look up names, and a blocked lookup must not pass for a blocked connection.
-internet=$(host -t A cdn.openbsd.org | awk '/has address/ { print $4; exit }')
+t "pf: relayd reaches no loopback mail" blocked _relayd 127.0.0.1 25
+t "pf: relayd reaches no loopback DNS" blocked _relayd 127.0.0.1 53
 t "pf: relayd reaches nothing on the internet" blocked _relayd "${internet}" 443
 t "pf: the deploy user reaches nothing" blocked deploy "${internet}" 443
+t "pf: the deploy user reaches no loopback mail" blocked deploy 127.0.0.1 25
+t "pf: the deploy user reaches no loopback DNS" blocked deploy 127.0.0.1 53
+t "pf: the deploy user reaches no loopback web" blocked deploy 127.0.0.1 8080
 t "pf: the DKIM signer reaches nothing" blocked _dkimsign "${internet}" 443
+t "pf: the DKIM signer reaches no loopback mail" blocked _dkimsign 127.0.0.1 25
+t "pf: the DKIM signer reaches no loopback DNS" blocked _dkimsign 127.0.0.1 53
+t "pf: the DKIM signer reaches no loopback web" blocked _dkimsign 127.0.0.1 8080
 t "pf: blocked packets are in the log" logged "${logged_before}"
 # These checks made the count that health-check reports. Clear it, unless it held a real one before.
 [ "${start}" -ne 0 ] || pfctl -z
@@ -341,6 +398,12 @@ t "DNS: blocklist loaded" no_such_name "${blocked_name}"
 t "DNS: Firefox is told to use this resolver" no_such_name use-application-dns.net
 t "DNS: other names resolve" sh -c 'dig +short @10.8.0.1 openbsd.org | grep -q .'
 t "DNS: the resolver checks DNSSEC" sh -c 'dig @10.8.0.1 +dnssec teoyujie.org SOA | grep -q "flags:.* ad[ ;]"'
-t "health-check runs" /usr/local/sbin/health-check
+health_check_ok() {
+	out=$(/usr/local/sbin/health-check 2>&1) || return 1
+	# In a fresh VM, patches, one-day certs and public DNS differ from the live server;
+	# local services, firewall, VPN and feeds must still be clean.
+	! printf '%s\n' "${out}" | grep -qE '^(disk |not running:|the firewall is off|pf blocked |.*broke their limits|wg0 is down|.*is missing|.*has not been rebuilt|.*has not loaded)'
+}
+t "health-check reports no local service, firewall, VPN or feed faults" health_check_ok
 t "health-check publishes the time it ran" sh -c '[ $(($(date +%s) - $(cut -d" " -f1 /var/www/status/health.txt))) -lt 60 ]'
 finish

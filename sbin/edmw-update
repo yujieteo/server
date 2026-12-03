@@ -209,7 +209,7 @@ sub ranked {
 sub choose {
 	my ($now, $threads, $previous, $pages) = @_;
 	my %used = map { $_->{link} => 1 } @$previous;
-	my @scanned = grep { defined } @$threads[0 .. $threads_scanned - 1];
+	my @scanned = @$threads > $threads_scanned ? @$threads[0 .. $threads_scanned - 1] : @$threads;
 	my (@comments, $fetched);
 	for my $thread (@scanned) {
 		my (%seen, @found);
@@ -225,9 +225,11 @@ sub choose {
 			next if $comment->{date} < $now - $comment_age || $comment->{date} > $now;
 			next if $comment->{body} =~ $blocked || $comment->{author} =~ $blocked;
 			next if length($comment->{body} =~ s{https?://\S+|@\S+}{}gr) < $min_characters;
+			my $author = $comment->{author} =~ s/"//gr;
+			my $thread_title = $thread->{title} =~ s/"//gr;
 			push @comments, {
 				picked => $now, date => $comment->{date}, link => $link, reactions => $comment->{reactions},
-				title => qq{New comment by $comment->{author} in "$thread->{title}"},
+				title => qq{New comment by $author in "$thread_title"},
 				description => excerpt($comment->{body}, $excerpt_length),
 			};
 			last if ++$kept == $comments_per_thread;

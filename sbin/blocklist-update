@@ -6,7 +6,7 @@ n=0
 for u in https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
 	https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt; do
 	n=$((n + 1))
-	ftp -MVo $d/list$n.new "$u"
+	ftp -w 20 -MVo $d/list$n.new "$u"
 	[ "$(wc -l < $d/list$n.new)" -gt 50000 ] || { echo "$u is too short, blocklist not changed"; exit 1; }
 done
 # A blocked name takes its subdomains with it, so a name under another blocked name is left out.

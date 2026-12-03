@@ -4,7 +4,6 @@ use warnings;
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 use Digest::MD5 qw(md5_hex);
-use Digest::SHA qw(sha256_hex);
 use FindBin;
 require "$FindBin::Bin/feed-common.pl";
 
@@ -13,9 +12,9 @@ my $notes_file = $ARGV[1] // '/var/www/web/site/notes/reading.txt';
 # The bet ledger, scored by the site build. It comes with each deploy of the site.
 my $bets_file = $ARGV[2] // '/var/www/web/site/api/bets.txt';
 my $site = 'https://teoyujie.org';
-my $max_items = 70;
+my $max_items = 120;
 my $excerpt_length = 600;
-my $about = "Mathematics, Stallman's political notes and the best Hacker News and EDMW comments, gathered from public feeds.";
+my $about = "Mathematics, Stallman's political notes and the best comments of Hacker News, EDMW and 14 other forums, gathered from public feeds.";
 (my $folder = $out) =~ s{/[^/]*$}{};
 my $edmw = "$folder/edmw.xml";
 
@@ -32,6 +31,16 @@ my @sources = (
 	['EDMW', $edmw, 15],
 );
 
+# forum-update writes one file of picked comments for each of these forums.
+my $forums_per_feed = 4;
+my @forum_sources = map { [$_->[1], "$folder/forums/$_->[0].xml", $forums_per_feed, "forum-$_->[0]"] } (
+	['mathoverflow', 'MathOverflow'], ['cstheory', 'Theoretical Computer Science'], ['stats', 'Cross Validated'],
+	['physics', 'Physics Stack Exchange'], ['tao', "Terence Tao's blog"], ['acx', 'Astral Codex Ten'],
+	['shtetl', 'Shtetl-Optimized'], ['lean-zulip', 'Lean Zulip'], ['category-theory-zulip', 'Category Theory Zulip'],
+	['ea-forum', 'EA Forum'], ['alignment-forum', 'AI Alignment Forum'],
+	['mathstodon', 'Mathstodon'], ['bluesky', 'Bluesky'], ['manifold', 'Manifold'],
+);
+
 my $forecasters_about = "Checkable bets by the 20 Hacker News commenters and 20 LessWrong writers of the two forecasting rankings, each with that day's market price, the source that settles it and a due date.";
 my $contact = 'contact@teoyujie.org';
 my $audit = 'https://github.com/yujieteo/site/tree/main/audits/forecasters';
@@ -44,11 +53,7 @@ my @forecasters = qw(
 	stcredzero wmf gojomo adventured jonnathanson earl Zigurd gbog nostrademons potatolicious
 	dasil003 snowwrestler nl jsjenkins168 Samuel_Michon bane bryanlarsen SwellJoe tptacek btilly
 );
-my @forecaster_sources = map { ['Hacker News', "https://hnrss.org/threads?id=$_", $forecasters_per_feed, "forecaster-$_"] } @forecasters;
-push @forecaster_sources,
-	["gojomo's blog", 'https://memesteading.wordpress.com/feed/', $forecasters_per_feed, 'forecaster-blog-gojomo'],
-	["bryanlarsen's blog", 'https://bryan.larsen.st/feed.xml', $forecasters_per_feed, 'forecaster-blog-bryanlarsen'],
-	["SwellJoe's blog", 'https://swelljoe.com/index.xml', $forecasters_per_feed, 'forecaster-blog-SwellJoe'];
+my @forecaster_sources = map { ['Hacker News', "https://hnrss.org/threads?id=$_", $forecasters_per_feed, "forecaster-$_"] } (@forecasters, 'gwern');
 
 # LessWrong serves a feed of comments and a feed of posts for each user id.
 my $lesswrong_pause = 2;
@@ -68,15 +73,18 @@ my @lesswrong_sources = map {
 } @lesswrong;
 # Zvi posts the same articles to his blog, so his LessWrong post feed would show each one twice.
 @lesswrong_sources = grep { $_->[3] ne 'forecaster-lw-posts-N9zj5qpTfqmbn9dro' } @lesswrong_sources;
-# Blogs these writers name as their own, and the one Hacker News account that names the same site as its LessWrong owner.
-push @lesswrong_sources,
+# Blogs these writers name as their own. Kept separate from lesswrong.com so a total LessWrong outage is detected.
+my @forecaster_blog_sources = (
+	["gojomo's blog", 'https://memesteading.wordpress.com/feed/', $forecasters_per_feed, 'forecaster-blog-gojomo'],
+	["bryanlarsen's blog", 'https://bryan.larsen.st/feed.xml', $forecasters_per_feed, 'forecaster-blog-bryanlarsen'],
+	["SwellJoe's blog", 'https://swelljoe.com/index.xml', $forecasters_per_feed, 'forecaster-blog-SwellJoe'],
 	["Zvi's blog", 'https://thezvi.wordpress.com/feed/', $forecasters_per_feed, 'forecaster-blog-zvi'],
 	["Matthew Barnett's blog", 'https://matthewbarnett.substack.com/feed', $forecasters_per_feed, 'forecaster-blog-matthew-barnett'],
 	['AI Futures Project blog', 'https://blog.aifutures.org/feed', $forecasters_per_feed, 'forecaster-blog-aifutures'],
 	["jsteinhardt's blog", 'https://bounded-regret.ghost.io/rss/', $forecasters_per_feed, 'forecaster-blog-jsteinhardt'],
 	["gwern's newsletter", 'https://gwern.substack.com/feed', $forecasters_per_feed, 'forecaster-blog-gwern'],
 	["Rohin Shah's blog", 'https://rohinshah.com/feed/', $forecasters_per_feed, 'forecaster-blog-rohinmshah'],
-	['Hacker News', 'https://hnrss.org/threads?id=gwern', $forecasters_per_feed, 'forecaster-gwern'];
+);
 
 my %months;
 @months{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = (0 .. 11);
@@ -155,7 +163,7 @@ sub parse {
 	my @items;
 	while ($xml =~ /<(item|entry)[\s>](.*?)<\/\1>/gs) {
 		my $block = $2;
-		my $title = headline(plain(field($block, 'title')));
+		my $title = plain(field($block, 'title'));
 		my $link = link_of($block);
 		my $date = epoch(plain(field($block, qw(pubDate published updated dc:date))));
 		my ($source, $text) = ($name, '');
@@ -168,6 +176,8 @@ sub parse {
 			$title = $1;
 			$text = excerpt($body, $excerpt_length);
 		}
+		$title = headline($title);
+		$source = headline($source);
 		next unless $title ne '' && $link =~ m{^https?://\S{1,2000}$} && defined $date;
 		my $identity = arxiv_identity($link);
 		push @items, { id => substr(md5_hex($identity // $link), 0, 8), title => $title, link => $link, date => $date, source => $source, label => $text eq '' ? $source : "$source: $text",
@@ -263,7 +273,7 @@ mkdir $cache unless -d $cache;
 
 # Every fetch comes first. With the texts in memory the job gives up ftp, and only then parses them.
 # hnrss and LessWrong get a pause between requests.
-for my $group ([0, \@sources], [$forecasters_pause, \@forecaster_sources], [$lesswrong_pause, \@lesswrong_sources]) {
+for my $group ([0, \@sources], [0, \@forum_sources], [$forecasters_pause, \@forecaster_sources], [0, \@forecaster_blog_sources], [$lesswrong_pause, \@lesswrong_sources]) {
 	my ($pause, $list) = @$group;
 	for my $source (@$list) {
 		sleep $pause if $pause;
@@ -277,6 +287,7 @@ my $clock_slack = 86400;
 my %saved_names;
 
 # A source that fails falls back to its last good copy, saved under its cache key.
+# A valid empty RSS/Atom document replaces the cache so stale items are not resurrected forever.
 sub gather {
 	my (@list) = @_;
 	my $working = 0;
@@ -287,7 +298,7 @@ sub gather {
 		(my $saved_name = $key // $name) =~ s/[^\w.-]+/-/g;
 		my $saved = "$cache/$saved_name";
 		$saved_names{$saved_name} = 1;
-		if (@items) {
+		if (@items || $xml =~ /<(?:rss|feed)\b/i) {
 			$working++;
 			publish($saved, $xml);
 		} else {
@@ -307,6 +318,9 @@ sub gather {
 
 my ($working, $seen) = gather(@sources);
 die "feed-update: only $working of " . scalar(@sources) . " sources worked, the old feed stays\n" if $working * 2 < @sources;
+# A forum with no pick this week has an empty file, so the forums do not count toward that limit.
+my (undef, $forum_seen) = gather(@forum_sources);
+$seen->{$_} //= $forum_seen->{$_} for keys %$forum_seen;
 
 # A note moves an item by one hour for each point, and its text goes first in the label.
 # A note under the item's id comes first. An arXiv item also finds a note saved under an older id.
@@ -330,15 +344,19 @@ my %reading = (
 publish("$folder/reading.html", render_page($now, \%reading, @sorted));
 publish($out, render($now, \%reading, @sorted));
 publish("$folder/reading.txt", render_text($now, 'The reading feed, newest first after notes.', 'To move an item or add a sentence to it, add a line to notes/reading.tsv in github.com/yujieteo/site.', @sorted));
+write_manifest($folder, $now);
 
 # Last, so a failing forecaster feed cannot stop the reading feed.
 my ($forecasters_working, $forecasters_seen) = gather(@forecaster_sources);
+my ($blogs_working, $blogs_seen) = gather(@forecaster_blog_sources);
 # A LessWrong writer with no posts has an empty feed, so a low count here is no reason to stop.
 my ($lesswrong_working, $lesswrong_seen) = gather(@lesswrong_sources);
 # One host serves most of the Hacker News feeds. When it is down, their last good copies fill in and health-check reports it.
-die "feed-update: no forecaster feed worked, the old page stays\n" unless $forecasters_working + $lesswrong_working;
+die "feed-update: no forecaster feed worked, the old page stays\n" unless $forecasters_working + $blogs_working + $lesswrong_working;
 warn "feed-update: no LessWrong feed worked\n" unless $lesswrong_working;
-$forecasters_seen->{$_} //= $lesswrong_seen->{$_} for keys %$lesswrong_seen;
+for my $extra ($blogs_seen, $lesswrong_seen) {
+	$forecasters_seen->{$_} //= $extra->{$_} for keys %$extra;
+}
 
 # The page keeps only bets: checkable claims in the ledger, each with a market price, a source and a due date.
 # The site build checks and scores the ledger. Here every cell is still treated as text from outside.
@@ -450,8 +468,8 @@ sub render_bets {
 		my $id = $bet->{id};
 		my ($snapshot) = $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)};
 		$snapshot = $snapshot ? join('-', $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)}) : '';
-		my $view = $bet->{p} ne '' ? 'Stated chance of YES: ' . percent($bet->{p}) : 'Takes the ' . uc($bet->{side}) . ' side, with no stated chance';
-		my $edited = $bet->{edited} ne '' ? " The site reports an edit on $bet->{edited}." : '';
+		my $view = $bet->{p} ne '' ? 'Stated chance of YES: ' . percent($bet->{p}) : 'Takes the ' . escaped(uc($bet->{side})) . ' side, with no stated chance';
+		my $edited = $bet->{edited} ne '' ? ' The site reports an edit on ' . escaped($bet->{edited}) . '.' : '';
 		my $live = !defined $bet->{live} ? '' : $bet->{live} eq 'present' ? " Still in its feed at $built, and the quote is still there." : " Still in its feed at $built, but the quote is no longer in the text.";
 		my $verdict;
 		if ($bet->{outcome} eq 'open') {
@@ -459,7 +477,7 @@ sub render_bets {
 		} elsif ($bet->{outcome} eq 'void') {
 			$verdict = 'Void: the source cancelled or only partly resolved it (' . anchor($bet->{evidence}, $bet->{settled}) . ').';
 		} else {
-			$verdict = 'Resolved ' . uc($bet->{outcome}) . ' on ' . anchor($bet->{evidence}, $bet->{settled}) . '.';
+			$verdict = 'Resolved ' . escaped(uc($bet->{outcome})) . ' on ' . anchor($bet->{evidence}, $bet->{settled}) . '.';
 			$verdict .= ' Factor against the market: ' . sprintf('%.3g', $bet->{factor}) . '. Running score of ' . escaped($bet->{by}) . ': ' . sprintf('%.3g', $bet->{running_e}) . '.' unless $bet->{repeat_of};
 		}
 		if (my $first = $bet->{repeat_of}) {
@@ -472,8 +490,8 @@ sub render_bets {
 			. '<p class="quote">“' . escaped($bet->{quote}) . "” — $by, " . anchor($bet->{url}, stamp($bet->{made})) . "</p>\n"
 			. "<p>$view. Market price that day: " . anchor($bet->{market}, percent($bet->{price})) . ' at ' . stamp($bet->{price_at}) . ".</p>\n"
 			. '<p>Fermi check: ' . anchor($bet->{fermi_url}, $bet->{fermi}) . "</p>\n"
-			. '<p>Settled only by ' . anchor($bet->{source}, 'the market\'s own resolution') . ", due $bet->{due}. $verdict$revises</p>\n$correction"
-			. '<p>Text: ' . anchor($bet->{archive}, "archive.org snapshot $snapshot") . ", SHA-256 <code>" . substr($bet->{sha256}, 0, 16) . "…</code>.$edited$live"
+			. '<p>Settled only by ' . anchor($bet->{source}, 'the market\'s own resolution') . ', due ' . escaped($bet->{due}) . ". $verdict$revises</p>\n$correction"
+			. '<p>Text: ' . anchor($bet->{archive}, "archive.org snapshot $snapshot") . ', SHA-256 <code>' . escaped(substr($bet->{sha256}, 0, 16)) . "…</code>.$edited$live"
 			. qq{ <a href="mailto:$contact?subject=Dispute%20of%20bet%20$id">Dispute this</a></p></li>\n};
 	}
 	$cards = '<p class="muted">No bets are recorded yet.</p>' if $cards eq '';
@@ -549,14 +567,5 @@ for my $item (@candidates) {
 	$text .= join("\t", $item->{id}, strftime('%Y-%m-%d', gmtime $item->{date}), map { my $x = $_; $x =~ s/[\t\n]/ /g; $x } $item->{source}, $item->{title}, $item->{link}, $item->{match}) . "\n";
 }
 publish("$folder/forecasters.txt", $text);
-
-# The manifest lets an agent ask once whether any text file changed. It lists what is in the folder now:
-# sg-update writes the policy file weekly, so that entry can be older than the others.
-my @manifest;
-for my $name (qw(reading.txt forecasters.txt singapore-policy-actionables.txt)) {
-	my $content = slurp("$folder/$name");
-	next if $content eq '';
-	push @manifest, sprintf('{"path": "/%s", "bytes": %d, "sha256": "%s"}', $name, length $content, sha256_hex($content));
-}
-publish("$folder/feeds-manifest.json", sprintf(qq{{"built_at": "%s", "files": [%s]}\n}, strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $now), join(', ', @manifest)));
+write_manifest($folder, $now);
 prune($cache, %saved_names);

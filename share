@@ -55,6 +55,7 @@ offset=$((days - life))
 [ "$offset" -lt 0 ] || offset=+$offset
 stamp=$(date -u -v"${offset}"d +%Y-%m-%dT%H:%M:%SZ)
 n=$(basename "$1" | tr -d '\n' | tr -c 'A-Za-z0-9._-' _)
+case $n in .*) n=_$n ;; esac
 d=$(openssl rand -hex 16)
 ssh "$server" "mkdir /var/www/files/f/$d && cat > /var/www/files/f/$d/$n && touch -d $stamp /var/www/files/f/$d" < "$1"
 echo "https://teoyujie.org/f/$d/$n"

@@ -12,19 +12,21 @@ fail() { echo "FAIL: $*"; failed=1; }
 
 # The first line of each tracked file says what it is, so a new script is checked without a change here.
 # The guest scripts under .github/ci run on OpenBSD too, so they get the same checks.
-shell=() perl=() python=()
+shell=() bash_scripts=() perl=() python=()
 while IFS= read -r f; do
 	[[ -f ${f} && ${f} != .github/workflows/* ]] || continue
 	first=
 	IFS= read -r first < "${f}" || :
 	case ${first} in
 	'#!/bin/sh'* | '#!/bin/ksh'*) shell+=("${f}") ;;
+	'#!/usr/bin/env bash'* | '#!/bin/bash'*) bash_scripts+=("${f}") ;;
 	'#!/usr/bin/perl'*) perl+=("${f}") ;;
 	'#!/usr/bin/env python3'*) python+=("${f}") ;;
 	*) [[ ${f} != *.pl ]] || perl+=("${f}") ;;
 	esac
 done < <(git ls-files)
 echo "Shell scripts: ${shell[*]}"
+echo "Bash scripts: ${bash_scripts[*]}"
 echo "Perl files: ${perl[*]}"
 echo "Python files: ${python[*]}"
 
@@ -38,6 +40,10 @@ done
 # Only warnings and errors fail the job. The info-level notes (SC1091, SC2016, SC2029, SC2086
 # and SC2329 at the time of writing) are left for the owner to decide on; run with -S style to see them.
 shellcheck -s sh -S warning "${shell[@]}" || fail shellcheck
+for f in "${bash_scripts[@]}"; do
+	bash -n "${f}" || fail "bash -n ${f}"
+done
+(( ${#bash_scripts[@]} == 0 )) || shellcheck -s bash -S warning "${bash_scripts[@]}" || fail 'shellcheck (bash)'
 
 # The scripts load feed-common.pl with require, at run time, so perl -c of a script does not compile it.
 # feed-common.pl is therefore checked on its own. It uses OpenBSD::Pledge and OpenBSD::Unveil,
@@ -81,9 +87,19 @@ life=$(sed -n 's/^life=\([0-9][0-9]*\)$/\1/p' share)
 mtime=$(sed -n 's@.*find /var/www/files/f .*-mtime +\([0-9][0-9]*\) .*@\1@p' etc/crontab)
 [[ -n ${life} && ${life} == "${mtime}" ]] || fail "share has life=${life}, but etc/crontab deletes share folders at -mtime +${mtime}"
 
-# The offline tests of the feed jobs and share --list.
+# forum-update, feed-update and health-check must list the exact same forum keys.
+forum_keys=$(perl -ne 'print "$+\n" if /^\t(?:stack_exchange|zulip)\(\x27([a-z0-9-]+)\x27|^\t\tkey => \x27([a-z0-9-]+)\x27/' sbin/forum-update | sort)
+feed_forum_keys=$(perl -ne 'if (/^\s*my \@forum_sources/../^\);/) { print "$1\n" while /\[\x27([a-z0-9-]+)\x27,/g }' sbin/feed-update | sort)
+health_forum_keys=$(sed -n 's/^for k in \(.*\); do$/\1/p' sbin/health-check | tr ' ' '\n' | sort)
+[[ -n ${forum_keys} && ${forum_keys} == "${feed_forum_keys}" && ${forum_keys} == "${health_forum_keys}" ]] ||
+	fail 'forum key list differs across forum-update, feed-update and health-check'
+
+# The offline tests of the feed jobs, reports, install guards, deploy-only, and share.
 prove tests/ || fail prove
 sh tests/share-list.sh || fail share-list
+sh tests/deploy-only.sh || fail deploy-only
+sh tests/install-guards.sh || fail install-guards
+python3 -B -m unittest discover -s tests -p 'test_*.py' || fail 'python tests'
 
 [[ ${failed} -eq 0 ]] && echo 'All offline checks passed.'
 exit "${failed}"

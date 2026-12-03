@@ -22,7 +22,7 @@ openssl x509 -checkend 1209600 -noout -in /etc/ssl/$d.fullchain.pem >/dev/null |
 openssl x509 -checkend 1209600 -noout -in /etc/ssl/lattice.$d.fullchain.pem >/dev/null ||
 	echo "the certificate of lattice.$d ends in less than 14 days"
 
-rdap_end=$(ftp -MVo - https://rdap.publicinterestregistry.org/rdap/domain/$d | tr -d ' \t\n' |
+rdap_end=$(ftp -w 20 -MVo - https://rdap.publicinterestregistry.org/rdap/domain/$d | tr -d ' \t\n' |
 	sed -n 's/.*"eventAction":"expiration","eventDate":"\([0-9-]*\)T.*/\1/p')
 if [ -z "$rdap_end" ]; then
 	echo "domain expiry: no answer from RDAP"
@@ -52,30 +52,55 @@ case $spamhaus_zen_answer in
 esac
 
 # Ages in minutes: find rounds up, so -mtime +0 would match every file.
-# feed-update hides a failing source behind its last good copy, and writes the manifest last: only ages show either.
+# feed-update hides a failing source behind its last good copy, and sg-update also writes the manifest: check each output.
 feed=/var/www/feed
-find $feed/feeds-manifest.json -mmin +360 | sed 's#.*/##; s/$/ has not been rebuilt for 6 hours: feed-update stops before it/'
+for f in reading.txt forecasters.txt feeds-manifest.json; do
+	if [ ! -e "$feed/$f" ]; then
+		echo "$f is missing"
+	else
+		find "$feed/$f" -mmin +360 | sed 's#.*/##; s/$/ has not been rebuilt for 6 hours: feed-update stops before it/'
+	fi
+done
 find $feed/edmw.xml -mmin +2880 2>/dev/null | sed 's#.*/##; s/$/ has not been rebuilt for 2 days/'
 # edmw-update writes its first file about a day after install, and install gives the script a new date.
 [ -e $feed/edmw.xml ] || find /usr/local/sbin/edmw-update -mmin +2880 | sed 's/.*/edmw.xml is still missing 2 days after install/'
+# forum-update rewrites the file of each forum that loads, four times a day.
+[ -e $feed/forums/state ] || find /usr/local/sbin/forum-update -mmin +2880 | sed 's/.*/forum-update has written nothing 2 days after install/'
+for k in mathoverflow cstheory stats physics tao acx shtetl lean-zulip category-theory-zulip ea-forum alignment-forum mathstodon bluesky manifold; do
+	if [ -e "$feed/forums/$k.xml" ]; then
+		find "$feed/forums/$k.xml" -mmin +2880 | sed 's#.*/##; s/$/ has not been rebuilt for 2 days: forum-update cannot read that forum/'
+	elif [ -e "$feed/forums/state" ]; then
+		find /usr/local/sbin/forum-update -mmin +2880 | sed "s/.*/$k.xml is still missing 2 days after install: forum-update cannot read that forum/"
+	fi
+done
 # sg-update touches sg-cache/fetched after each weekly fetch that works. The page age alone is no clock for
 # the fetch: sg-update --render writes the pages again after each deploy that brings new notes.
 # The page age still shows a fetch that worked but found no document to list.
 fetched=$feed/sg-cache/fetched
-find $fetched -mmin +11520 2>/dev/null | sed 's/.*/the Singapore sources have not been fetched for 8 days: sg-update fails before its stamp/'
-find $feed/singapore-policy-actionables.txt -mmin +11520 2>/dev/null | sed 's#.*/##; s/$/ has not been rebuilt for 8 days/'
-# Every listed document needs a note. An agent writes them after the Saturday fetch; a day is long enough.
 policy=$feed/singapore-policy-actionables.txt
-find $fetched -mmin +1440 2>/dev/null | grep -q . &&
-	awk -F'\t' '!/^#/ && $10 == "" { n++ } END { if (n) print n " Singapore policy documents have had no note for a day: add lines to notes/policy.tsv in the site repo" }' $policy
+if [ ! -e "$fetched" ]; then
+	echo "sg-cache/fetched is missing: sg-update has not fetched the Singapore sources"
+else
+	find "$fetched" -mmin +11520 | sed 's/.*/the Singapore sources have not been fetched for 8 days: sg-update fails before its stamp/'
+fi
+if [ ! -e "$policy" ]; then
+	echo "singapore-policy-actionables.txt is missing"
+else
+	find "$policy" -mmin +11520 | sed 's#.*/##; s/$/ has not been rebuilt for 8 days/'
+fi
+# Every listed document needs a note. An agent writes them after the Saturday fetch; a day is long enough.
+[ -e "$policy" ] && find "$fetched" -mmin +1440 2>/dev/null | grep -q . &&
+	awk -F'\t' '!/^#/ && $10 == "" { n++ } END { if (n) print n " Singapore policy documents have had no note for a day: add lines to notes/policy.tsv in the site repo" }' "$policy"
 find $feed/sg-cache -type f ! -name fetched -mmin +30240 2>/dev/null | sed 's#.*/##; s/^/Singapore source has not loaded for 3 weeks: /'
-find $feed/cache -type f -mmin +4320 ! -name 'forecaster-*' 2>/dev/null | sed 's#.*/##; s/^/feed source has not loaded for 3 days: /'
-# A quiet forecaster still has a feed that loads, so none loading in a day means hnrss.org is down.
+find $feed/cache -type f -mmin +4320 ! -name 'forecaster-*' ! -name 'forum-*' 2>/dev/null | sed 's#.*/##; s/^/feed source has not loaded for 3 days: /'
+find $feed/cache -type f -name 'forecaster-blog-*' -mmin +4320 2>/dev/null | sed 's#.*/##; s/^/forecaster blog has not loaded for 3 days: /'
+# A quiet forecaster still has a feed that loads, so none loading in a day means the host is down.
 find $feed/cache -type f -name 'forecaster-*' ! -name 'forecaster-lw-*' ! -name 'forecaster-blog-*' -mmin -1440 2>/dev/null | grep -q . || echo "no Hacker News forecaster feed has loaded for a day"
+find $feed/cache -type f -name 'forecaster-lw-*' -mmin -1440 2>/dev/null | grep -q . || echo "no LessWrong forecaster feed has loaded for a day"
 
 # Only the two newest releases get patches. A release's folder appears when it comes out.
 following() { awk -v v="$1" 'BEGIN { printf "%.1f", v + 0.1 }'; }
-released() { ftp -MVo /dev/null "https://cdn.openbsd.org/pub/OpenBSD/$1/amd64/SHA256.sig" 2>/dev/null; }
+released() { ftp -w 20 -MVo /dev/null "https://cdn.openbsd.org/pub/OpenBSD/$1/amd64/SHA256.sig" 2>/dev/null; }
 release=$(uname -r)
 next_release=$(following "$release")
 if released "$(following "$next_release")"; then
@@ -89,7 +114,7 @@ ct_last_id_file=/var/db/ct-last-id
 keys=$(sed -n 's/^[[:space:]]*domain key "\([^"]*\)".*/\1/p' /etc/acme-client.conf |
 	while read -r k; do openssl pkey -in "$k" -pubout -outform DER | sha256; done | tr '\n' ' ')
 last=$(cat $ct_last_id_file 2>/dev/null)
-ftp -MVo - "https://api.certspotter.com/v1/issuances?domain=$d&include_subdomains=true${last:+&after=$last}" |
+ftp -w 20 -MVo - "https://api.certspotter.com/v1/issuances?domain=$d&include_subdomains=true${last:+&after=$last}" |
 	tr -d ' \t"[]{}\n' | tr ',' '\n' | awk -F: -v keys="$keys" -v s="$ct_last_id_file" -v new="${last:+yes}" '
 	BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) own[k[i]] = 1 }
 	$1 == "id" { id = $2 }
