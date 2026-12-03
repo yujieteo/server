@@ -2,7 +2,7 @@
 # The outside watch, from a machine that is not the server:
 #   bash .github/ci/outside          the outside set of test.sh
 #   bash .github/ci/outside --scan   and then all TCP ports, testssl.sh and the DNSSEC chain of the TLSA record
-# Tools: nix shell nixpkgs#netcat nixpkgs#openssl nixpkgs#bind.dnsutils nixpkgs#nmap nixpkgs#testssl nixpkgs#jq
+# Tools: nix shell nixpkgs#gawk nixpkgs#netcat nixpkgs#openssl nixpkgs#bind.dnsutils nixpkgs#nmap nixpkgs#testssl nixpkgs#jq
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 d=teoyujie.org
@@ -25,7 +25,7 @@ nmap -Pn -sT -p- -T4 -oG "${tmp}/nmap" "${d}" > /dev/null
 ports=$(sed -n 's/.*Ports: //p' "${tmp}/nmap" | tr ',' '\n' | awk -F/ '{ gsub(/ /, "", $1); print $1 "/" $2 }' | sort -n | tr '\n' ' ')
 t "nmap: of all TCP ports only 25, 80 and 443 are open (${ports})" test "${ports}" = '25/open 80/open 443/open '
 # Any finding of MEDIUM or worse fails. Only the four groups that open fewer than 60 connections run. pf blocks a
-# host for a day when it holds 100 connections, and a closed one still counts until its state ends a minute or two later.
+# host for 15 minutes when it holds 500 connections, and a closed one still counts until its state ends a minute or two later.
 severe() { jq -r '.scanResult[] | .[] | arrays | .[] | select(.severity == "MEDIUM" or .severity == "HIGH" or .severity == "CRITICAL") | .id' "$1" | tr '\n' ' '; }
 clean() { [ -s "$1" ] && [ -z "$(severe "$1")" ]; }
 testssl.sh --quiet --warnings off --ip one -p -S -P -U --jsonfile-pretty "${tmp}/443.json" "${d}:443" > /dev/null 2>&1

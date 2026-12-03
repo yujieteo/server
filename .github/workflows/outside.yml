@@ -36,7 +36,7 @@ jobs:
         run: |
           scan=
           [ "${GITHUB_EVENT_NAME}" != workflow_dispatch ] || scan=--scan
-          nix shell nixpkgs#netcat nixpkgs#openssl nixpkgs#bind.dnsutils nixpkgs#nmap nixpkgs#testssl nixpkgs#jq \
+          nix shell nixpkgs#gawk nixpkgs#netcat nixpkgs#openssl nixpkgs#bind.dnsutils nixpkgs#nmap nixpkgs#testssl nixpkgs#jq \
             -c bash .github/ci/outside ${scan} | tee "${RUNNER_TEMP}/outside.txt"
       - name: Open an issue, or add to the open one
         if: failure()
