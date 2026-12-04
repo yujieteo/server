@@ -65,7 +65,24 @@ web_checks() {
 	fi
 	t "web: feed pages run no script" has_header /reading.html "Content-Security-Policy: default-src 'none'"
 	t "web: feed files may be reused for five minutes" has_header /reading.txt "Cache-Control: max-age=300, must-revalidate"
-	t "web: the feed manifest is served" has_header /feeds-manifest.json "Content-Type: application/json"
+	t "web: the feed manifest is served" has_header /feeds-manifest.json "Content-Type: application/json; charset=utf-8"
+	t "web: reading feed declares RSS UTF-8" has_header /feed.xml "Content-Type: application/rss+xml; charset=utf-8"
+	t "web: HTML pages declare UTF-8" has_header / "Content-Type: text/html; charset=utf-8"
+	t "web: responses advertise byte ranges" has_header / "Accept-Ranges: bytes"
+	t "web: pages advertise posts Atom feed via Link" has_header / 'Link: </atom.xml>; rel="alternate"; type="application/atom+xml"'
+	t "web: pages advertise sitemap via Link" has_header / 'Link: </sitemap.xml>; rel="sitemap"; type="application/xml"'
+	if [ ! -d /var/www/web ] || [ -f /var/www/web/site/atom.xml ]; then
+		t "web: posts Atom feed declares Atom UTF-8" has_header /atom.xml "Content-Type: application/atom+xml; charset=utf-8"
+		t "web: posts Atom feed allows CORS" has_header /atom.xml 'Access-Control-Allow-Origin: \*'
+	fi
+	if [ ! -d /var/www/web ] || [ -f /var/www/web/site/llms.txt ]; then
+		t "web: llms.txt declares UTF-8" has_header /llms.txt "Content-Type: text/plain; charset=utf-8"
+		t "web: llms.txt allows CORS" has_header /llms.txt 'Access-Control-Allow-Origin: \*'
+	fi
+	if [ ! -d /var/www/web ] || [ -f /var/www/web/site/api/datapackage.json ]; then
+		t "web: /api/ advertises datapackage.json via Link" has_header /api/ 'Link: </api/datapackage.json>; rel="describedby"; type="application/json"'
+		t "web: /api/ allows CORS" has_header /api/ 'Access-Control-Allow-Origin: \*'
+	fi
 	t "web: a cached feed keeps the security headers" has_header /reading.txt "X-Content-Type-Options: nosniff"
 	t "web: www to bare" is_eq '301 https://teoyujie.org/a' status 443 www.teoyujie.org /a
 	t "web: HTTP to HTTPS" is_eq '301 https://teoyujie.org/a' status 80 teoyujie.org /a
