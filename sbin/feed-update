@@ -358,6 +358,17 @@ for my $extra ($blogs_seen, $lesswrong_seen) {
 	$forecasters_seen->{$_} //= $extra->{$_} for keys %$extra;
 }
 
+# Explicit schema for a row in the scored bet ledger (api/bets.txt).
+# Normalizing every column to a defined string at the parse boundary keeps all downstream
+# tally and rendering code free of missing-key checks, even on older ledger exports.
+my @BET_COLUMNS = qw(
+	id made by claim quote url archive market price price_at side p source due
+	outcome settled evidence factor running_e edited fermi fermi_url sha256
+	revises repeat_of correction
+);
+my @BET_REQUIRED_URL_KEYS = qw(url archive market source);
+my @BET_URL_KEYS = qw(url archive market source evidence fermi_url);
+
 # The page keeps only bets: checkable claims in the ledger, each with a market price, a source and a due date.
 # The site build checks and scores the ledger. Here every cell is still treated as text from outside.
 sub read_bets {
@@ -369,18 +380,19 @@ sub read_bets {
 	for my $line (@lines) {
 		my %bet;
 		@bet{@columns} = map { valid($_) } split /\t/, $line, -1;
-		next unless ($bet{id} // '') =~ /^[0-9a-f]{8}$/ && ($bet{made} // '') =~ /^\d{4}-\d\d-\d\dT\d\d:\d\d/;
-		next unless grep { ($bet{$_} // '') =~ m{^https://\S+$} } qw(url archive market source);
-		$bet{$_} = '' for grep { ($bet{$_} // '') ne '' && $bet{$_} !~ m{^https://\S+$} } qw(url archive market source evidence fermi_url);
+		$bet{$_} //= '' for @BET_COLUMNS;
+		next unless $bet{id} =~ /^[0-9a-f]{8}$/ && $bet{made} =~ /^\d{4}-\d\d-\d\dT\d\d:\d\d/;
+		next unless grep { $bet{$_} =~ m{^https://\S+$} } @BET_REQUIRED_URL_KEYS;
+		$bet{$_} = '' for grep { $bet{$_} ne '' && $bet{$_} !~ m{^https://\S+$} } @BET_URL_KEYS;
 		push @bets, \%bet;
 	}
 	my %by_id = map { $_->{id} => $_ } @bets;
 	for my $bet (@bets) {
-		my $id = $bet->{repeat_of} // '';
+		my $id = $bet->{repeat_of};
 		my $first = $id =~ /\A[0-9a-f]{8}\z/ ? $by_id{$id} : undef;
-		delete $bet->{repeat_of} unless $first && $id ne $bet->{id}
-			&& ($bet->{by} // '') ne '' && ($first->{by} // '') eq $bet->{by}
-			&& ($bet->{market} // '') ne '' && ($first->{market} // '') eq $bet->{market};
+		$bet->{repeat_of} = '' unless $first && $id ne $bet->{id}
+			&& $bet->{by} ne '' && $first->{by} eq $bet->{by}
+			&& $bet->{market} ne '' && $first->{market} eq $bet->{market};
 	}
 	return @bets;
 }
@@ -601,8 +613,8 @@ sub bet_feed_items {
 	return @items;
 }
 
-my @bets = read_bets($bets_text);
 die "feed-update: no bet ledger at $bets_file, the old page stays\n" unless $bets_text =~ /^id\t/;
+my @bets = read_bets($bets_text);
 check_live_quotes(\@bets, $forecasters_seen);
 my @candidates = find_candidates($forecasters_seen, \@bets);
 my @people = (@forecasters, map { $_->[0] } @lesswrong);
