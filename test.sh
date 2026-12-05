@@ -91,6 +91,9 @@ web_checks() {
 	t "web: ACME on HTTP" is_eq '404 ' status 80 teoyujie.org /.well-known/acme-challenge/x
 	t "web: MTA-STS policy" is_eq '200 ' status 443 mta-sts.teoyujie.org /.well-known/mta-sts.txt
 	t "web: no file list" not is_eq '200 ' status 443 teoyujie.org /f/
+	t "web: /forecasts/ redirects to /forecasters.html" is_eq '301 https://teoyujie.org/forecasters.html' status 443 teoyujie.org /forecasts/
+	t "web: /sg-notes.tsv redirects to /notes/policy.txt" is_eq '301 https://teoyujie.org/notes/policy.txt' status 443 teoyujie.org /sg-notes.tsv
+	t "web: retired pages return 410" is_eq '410 ' status 443 teoyujie.org /khan-stacks-drill/
 	t "web: the site keeps its own certificate" certificate_names teoyujie.org teoyujie.org
 	t "web: www keeps the site's certificate" certificate_names www.teoyujie.org teoyujie.org
 	t "lattice: relayd serves the Lattice certificate" certificate_names lattice.teoyujie.org lattice.teoyujie.org
