@@ -206,42 +206,40 @@ sub ranked {
 	return sort { $b->{gain} <=> $a->{gain} || $a->{id} <=> $b->{id} } @threads;
 }
 
-sub choose {
-	my ($now, $threads, $previous, $pages) = @_;
-	my %used = map { $_->{link} => 1 } @$previous;
-	my @scanned = @$threads > $threads_scanned ? @$threads[0 .. $threads_scanned - 1] : @$threads;
-	my (@comments, $fetched);
-	for my $thread (@scanned) {
-		my (%seen, @found);
-		for my $page (pages_for($thread, $thread->{gain})) {
-			my $html = $pages->{"$thread->{id} $page"} // '';
-			$fetched++ if $html =~ /<article class="message message--post /;
-			push @found, grep { !$seen{$_->{id}}++ } comments_in($html);
-		}
-		my $kept = 0;
-		for my $comment (sort { $b->{reactions} <=> $a->{reactions} || $a->{id} <=> $b->{id} } @found) {
-			my $link = "$base$thread->{path}post-$comment->{id}";
-			next if $used{$link} || $comment->{reactions} < $min_reactions;
-			next if $comment->{date} < $now - $comment_age || $comment->{date} > $now;
-			next if $comment->{body} =~ $blocked || $comment->{author} =~ $blocked;
-			next if length($comment->{body} =~ s{https?://\S+|@\S+}{}gr) < $min_characters;
-			my $author = $comment->{author} =~ s/"//gr;
-			my $thread_title = $thread->{title} =~ s/"//gr;
-			push @comments, {
-				picked => $now, date => $comment->{date}, link => $link, reactions => $comment->{reactions},
-				title => qq{New comment by $author in "$thread_title"},
-				description => excerpt($comment->{body}, $excerpt_length),
-			};
-			last if ++$kept == $comments_per_thread;
-		}
+sub pick_thread_comments {
+	my ($now, $thread, $used, $pages) = @_;
+	my (%seen, @found);
+	my $fetched = 0;
+	for my $page (pages_for($thread, $thread->{gain})) {
+		my $html = $pages->{"$thread->{id} $page"} // '';
+		$fetched++ if $html =~ /<article class="message message--post /;
+		push @found, grep { !$seen{$_->{id}}++ } comments_in($html);
 	}
-	return undef if @scanned && !$fetched;
-	@comments = sort { $b->{reactions} <=> $a->{reactions} } @comments;
-	splice @comments, $comments_published if @comments > $comments_published;
+	my @picked;
+	for my $comment (sort { $b->{reactions} <=> $a->{reactions} || $a->{id} <=> $b->{id} } @found) {
+		my $link = "$base$thread->{path}post-$comment->{id}";
+		next if $used->{$link} || $comment->{reactions} < $min_reactions;
+		next if $comment->{date} < $now - $comment_age || $comment->{date} > $now;
+		next if $comment->{body} =~ $blocked || $comment->{author} =~ $blocked;
+		next if length($comment->{body} =~ s{https?://\S+|@\S+}{}gr) < $min_characters;
+		my $author = $comment->{author} =~ s/"//gr;
+		my $thread_title = $thread->{title} =~ s/"//gr;
+		push @picked, {
+			picked => $now, date => $comment->{date}, link => $link, reactions => $comment->{reactions},
+			title => qq{New comment by $author in "$thread_title"},
+			description => excerpt($comment->{body}, $excerpt_length),
+		};
+		last if @picked == $comments_per_thread;
+	}
+	return ($fetched, @picked);
+}
+
+sub pick_threads {
+	my ($now, $threads, $used) = @_;
 	my @picks;
 	for my $thread (@$threads) {
 		my $link = $base . $thread->{path};
-		next if $used{$link};
+		next if $used->{$link};
 		push @picks, {
 			picked => $now, date => $now, link => $link,
 			title => "$thread->{title} (+$thread->{gain} replies)",
@@ -249,6 +247,23 @@ sub choose {
 		};
 		last if @picks == $threads_published;
 	}
+	return @picks;
+}
+
+sub choose {
+	my ($now, $threads, $previous, $pages) = @_;
+	my %used = map { $_->{link} => 1 } @$previous;
+	my @scanned = @$threads > $threads_scanned ? @$threads[0 .. $threads_scanned - 1] : @$threads;
+	my (@comments, $fetched);
+	for my $thread (@scanned) {
+		my ($thread_fetched, @thread_comments) = pick_thread_comments($now, $thread, \%used, $pages);
+		$fetched += $thread_fetched;
+		push @comments, @thread_comments;
+	}
+	return undef if @scanned && !$fetched;
+	@comments = sort { $b->{reactions} <=> $a->{reactions} } @comments;
+	splice @comments, $comments_published if @comments > $comments_published;
+	my @picks = pick_threads($now, $threads, \%used);
 	return [@picks, @comments];
 }
 
