@@ -9,9 +9,7 @@ use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use FindBin;
 use JSON::PP qw(decode_json);
-use POSIX qw(strftime);
 use Test::More;
-use Time::Local qw(timegm);
 use lib "$FindBin::Bin/lib";
 use TestFiles;
 
