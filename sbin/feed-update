@@ -53,6 +53,8 @@ my @forecasters = qw(
 	stcredzero wmf gojomo adventured jonnathanson earl Zigurd gbog nostrademons potatolicious
 	dasil003 snowwrestler nl jsjenkins168 Samuel_Michon bane bryanlarsen SwellJoe tptacek btilly
 );
+# gwern is counted among the 20 LessWrong writers (not @forecasters, so @people stays 40 total),
+# but also posts forecasts on Hacker News, so we fetch 21 HN feeds here.
 my @forecaster_sources = map { ['Hacker News', "https://hnrss.org/threads?id=$_", $forecasters_per_feed, "forecaster-$_"] } (@forecasters, 'gwern');
 
 # LessWrong serves a feed of comments and a feed of posts for each user id.
@@ -471,6 +473,8 @@ sub anchor {
 }
 
 # Settlements and scored forecasts are separate: a repeated bet is still kept in the ledger.
+# Invariant: @$bets must stay in oldest-to-newest ledger order so the last valid running_e seen
+# for each person is their current running score (and render_bets reverses the list for display).
 sub tally_people {
 	my ($people, $bets) = @_;
 	my %person = map { $_ => { bets => 0, settled => 0, scored => 0, score => 1 } } @$people;
@@ -543,6 +547,7 @@ sub render_bets {
 	}
 	my @none = sort { lc $a cmp lc $b } grep { !$person->{$_}{bets} } @$people;
 	my $none = @none ? '<p>No priced bet yet: ' . join(', ', map { escaped($_) } @none) . '.</p>' : '';
+	# @list arrives in oldest-to-newest ledger order (required by tally_people); reverse for newest-first HTML.
 	my $cards = join '', map { render_bet_card($_, $built, $today, $live_quotes->{$_->{id}}) } reverse @list;
 	$cards = '<p class="muted">No bets are recorded yet.</p>' if $cards eq '';
 	my $description = escaped($forecasters_about);
@@ -587,6 +592,8 @@ $cards</ol></article></main>
 EOF
 }
 
+# RSS formatting is intentionally plainer than HTML (bet_verdict / render_bet_card): feed items
+# keep raw ledger factor/running_e strings and lowercase side/outcome without HTML anchors.
 sub settled_bet_label {
 	my ($bet, $repeat) = @_;
 	if ($bet->{outcome} eq 'void') {
