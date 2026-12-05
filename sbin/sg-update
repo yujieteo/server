@@ -149,43 +149,40 @@ sub still_open {
 	return $item->{kind} eq 'consultation' && $item->{source} eq 'REACH';
 }
 
+sub age_days {
+	my ($item, $now) = @_;
+	my $age = int(($now - $item->{date}) / $day);
+	return 0 if $age < 0;
+	# A consultation stays useful while it is open, so its age costs little.
+	return $open_age_limit if $age > $open_age_limit && still_open($item);
+	return $age;
+}
+
+sub score_adjustments {
+	my ($item, $now, $note) = @_;
+	my ($kind, $title) = @$item{qw(kind title)};
+	my @changes = map { [$lens_points, "$_ +$lens_points"] } @{$item->{lenses}};
+	push @changes, [$action_points, "action +$action_points"] if $title =~ $action;
+	push @changes, [$data_points, "data +$data_points"] if $kind eq 'reply' && $title =~ $data;
+	push @changes, [$ceremony_points, "ceremony $ceremony_points"] if $title =~ $ceremony;
+	my $age = age_days($item, $now);
+	push @changes, [$points_per_day * $age, 'age ' . $points_per_day * $age] if $age;
+	push @changes, [$note->{points}, sprintf 'note %+d', $note->{points}] if $note && $note->{points};
+	return @changes;
+}
+
 # Sets the lenses, the note, the score and the reasons for the score.
 sub rank {
 	my ($item, $now, $notes) = @_;
 	my $kind = $item->{kind};
-	my $title = $item->{title};
-	my $text = "$title; $item->{tags}";
-	my @why = ("$kind $kind_points{$kind}");
-	my $score = $kind_points{$kind};
+	my $text = "$item->{title}; $item->{tags}";
 	$item->{lenses} = [map { $_->[0] } grep { $text =~ $_->[1] } @lenses];
-	for my $lens (@{$item->{lenses}}) {
-		$score += $lens_points;
-		push @why, "$lens +$lens_points";
-	}
-	if ($title =~ $action) {
-		$score += $action_points;
-		push @why, "action +$action_points";
-	}
-	if ($kind eq 'reply' && $title =~ $data) {
-		$score += $data_points;
-		push @why, "data +$data_points";
-	}
-	if ($title =~ $ceremony) {
-		$score += $ceremony_points;
-		push @why, "ceremony $ceremony_points";
-	}
-	my $age = int(($now - $item->{date}) / $day);
-	$age = 0 if $age < 0;
-	# A consultation stays useful while it is open, so its age costs little.
-	$age = $open_age_limit if $age > $open_age_limit && still_open($item);
-	if ($age) {
-		$score += $points_per_day * $age;
-		push @why, 'age ' . $points_per_day * $age;
-	}
 	my $note = $notes->{$item->{id}};
-	if ($note && $note->{points}) {
-		$score += $note->{points};
-		push @why, sprintf 'note %+d', $note->{points};
+	my $score = $kind_points{$kind};
+	my @why = ("$kind $score");
+	for my $change (score_adjustments($item, $now, $note)) {
+		$score += $change->[0];
+		push @why, $change->[1];
 	}
 	$item->{note} = $note ? $note->{text} : '';
 	$item->{score} = $score;
