@@ -271,13 +271,19 @@ my $bets_text = slurp($bets_file);
 confine($folder);
 mkdir $cache unless -d $cache;
 
+sub source_id {
+	my ($source) = @_;
+	return $source->[3] // $source->[0];
+}
+
 # Every fetch comes first. With the texts in memory the job gives up ftp, and only then parses them.
 # hnrss and LessWrong get a pause between requests.
+my %fetched_xml;
 for my $group ([0, \@sources], [0, \@forum_sources], [$forecasters_pause, \@forecaster_sources], [0, \@forecaster_blog_sources], [$lesswrong_pause, \@lesswrong_sources]) {
 	my ($pause, $list) = @$group;
 	for my $source (@$list) {
 		sleep $pause if $pause;
-		$source->[4] = fetch($source->[1]);
+		$fetched_xml{source_id($source)} = fetch($source->[1]);
 	}
 }
 fetched();
@@ -293,9 +299,11 @@ sub gather {
 	my $working = 0;
 	my %seen;
 	for my $source (@list) {
-		my ($name, undef, $limit, $key, $xml) = @$source;
+		my ($name, undef, $limit) = @$source;
+		my $id = source_id($source);
+		my $xml = $fetched_xml{$id} // '';
 		my @items = parse($xml, $name, $limit);
-		(my $saved_name = $key // $name) =~ s/[^\w.-]+/-/g;
+		(my $saved_name = $id) =~ s/[^\w.-]+/-/g;
 		my $saved = "$cache/$saved_name";
 		$saved_names{$saved_name} = 1;
 		if (@items || $xml =~ /<(?:rss|feed)\b/i) {
@@ -401,12 +409,14 @@ sub read_bets {
 sub check_live_quotes {
 	my ($bets, $forecasters_seen) = @_;
 	my %live = map { $_->{link} => $_ } values %$forecasters_seen;
+	my %status;
 	for my $bet (@$bets) {
 		my $item = $live{$bet->{url}} or next;
 		(my $quote = $bet->{quote}) =~ s/\s+//g;
 		(my $body = $item->{body}) =~ s/\s+//g;
-		$bet->{live} = index($body, $quote) >= 0 ? 'present' : 'missing';
+		$status{$bet->{id}} = index($body, $quote) >= 0 ? 'present' : 'missing';
 	}
+	return \%status;
 }
 
 # New items that may make or revise a claim, for an agent to record or pass over: a stated chance, a
@@ -494,20 +504,20 @@ sub bet_verdict {
 }
 
 sub live_quote_note {
-	my ($bet, $built) = @_;
-	return '' unless defined $bet->{live};
-	return $bet->{live} eq 'present'
+	my ($status, $built) = @_;
+	return '' unless defined $status;
+	return $status eq 'present'
 		? " Still in its feed at $built, and the quote is still there."
 		: " Still in its feed at $built, but the quote is no longer in the text.";
 }
 
 sub render_bet_card {
-	my ($bet, $built, $today) = @_;
+	my ($bet, $built, $today, $live_status) = @_;
 	my $id = $bet->{id};
 	my $snapshot = $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)} ? "$1-$2-$3" : '';
 	my $view = $bet->{p} ne '' ? 'Stated chance of YES: ' . percent($bet->{p}) : 'Takes the ' . escaped(uc($bet->{side})) . ' side, with no stated chance';
 	my $edited = $bet->{edited} ne '' ? ' The site reports an edit on ' . escaped($bet->{edited}) . '.' : '';
-	my $live = live_quote_note($bet, $built);
+	my $live = live_quote_note($live_status, $built);
 	my $verdict = bet_verdict($bet, $today);
 	my $revises = $bet->{revises} =~ /^[0-9a-f]{8}$/ ? qq{ Revises <a href="#bet-$bet->{revises}">bet $bet->{revises}</a>.} : '';
 	my $correction = $bet->{correction} ne '' ? '<p>Correction: ' . escaped($bet->{correction}) . '</p>' : '';
@@ -522,7 +532,7 @@ sub render_bet_card {
 }
 
 sub render_bets {
-	my ($now, $people, $person, @list) = @_;
+	my ($now, $people, $person, $live_quotes, @list) = @_;
 	my $built = strftime('%d %b %Y, %H:%M UTC', gmtime $now);
 	my $today = strftime('%Y-%m-%d', gmtime $now);
 	my $rows = '';
@@ -533,7 +543,7 @@ sub render_bets {
 	}
 	my @none = sort { lc $a cmp lc $b } grep { !$person->{$_}{bets} } @$people;
 	my $none = @none ? '<p>No priced bet yet: ' . join(', ', map { escaped($_) } @none) . '.</p>' : '';
-	my $cards = join '', map { render_bet_card($_, $built, $today) } reverse @list;
+	my $cards = join '', map { render_bet_card($_, $built, $today, $live_quotes->{$_->{id}}) } reverse @list;
 	$cards = '<p class="muted">No bets are recorded yet.</p>' if $cards eq '';
 	my $description = escaped($forecasters_about);
 	my $count = @list;
@@ -615,14 +625,14 @@ sub bet_feed_items {
 
 die "feed-update: no bet ledger at $bets_file, the old page stays\n" unless $bets_text =~ /^id\t/;
 my @bets = read_bets($bets_text);
-check_live_quotes(\@bets, $forecasters_seen);
+my $live_quotes = check_live_quotes(\@bets, $forecasters_seen);
 my @candidates = find_candidates($forecasters_seen, \@bets);
 my @people = (@forecasters, map { $_->[0] } @lesswrong);
 my $person = tally_people(\@people, \@bets);
 my @feed_items = bet_feed_items(@bets);
 
 my %forecasters = (id => 'forecasters', xml => 'forecasters.xml', about => $forecasters_about);
-publish("$folder/forecasters.html", render_bets($now, \@people, $person, @bets));
+publish("$folder/forecasters.html", render_bets($now, \@people, $person, $live_quotes, @bets));
 publish("$folder/forecasters.xml", render($now, \%forecasters, @feed_items));
 my $queue = strftime('%Y-%m-%d %H:%M UTC', gmtime $now);
 my $text = "# New items by the 40 ranked forecasters that may make or revise a checkable claim and are not in the bet ledger yet. Built $queue.\n"
