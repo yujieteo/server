@@ -354,13 +354,42 @@ sub collect_items {
 	return ($working, $reach_fetched, \%copies, [values %seen]);
 }
 
+sub should_skip_render {
+	my ($notes_path, $text_path) = @_;
+	return 1 unless -e $notes_path;
+	# The change time, because a deploy sets it whatever date the build gave the file.
+	return -e $text_path && (stat $notes_path)[10] <= (stat $text_path)[9];
+}
+
+sub rank_window {
+	my ($items, $now, $notes) = @_;
+	my @in_window;
+	for my $item (@$items) {
+		next if $item->{date} > $now;
+		$item->{kind} = kind_of($item);
+		# An open consultation stays listed for longer than other documents.
+		my $cutoff = $now - (still_open($item) ? $open_window : $window);
+		next unless $item->{date} > $cutoff;
+		rank($item, $now, $notes);
+		push @in_window, $item;
+	}
+	return sort { $b->{score} <=> $a->{score} || $b->{date} <=> $a->{date} || $a->{id} cmp $b->{id} } @in_window;
+}
+
+sub publish_outputs {
+	my ($now, $reach_fetched, @items) = @_;
+	my @top = @items > $page_items ? @items[0 .. $page_items - 1] : @items;
+	my @listed = @items > $text_items ? @items[0 .. $text_items - 1] : @items;
+	publish("$dir/singapore-policy-actionables.html", render_page($now, @top));
+	publish("$dir/singapore-policy-actionables.xml", render_rss($now, @top));
+	publish("$dir/singapore-policy-actionables.txt", render_text($now, $reach_fetched, @listed));
+	write_manifest($dir, time);
+}
+
 # The first run after install has no saved copies, so it fetches.
 $render_only = 0 unless -e $stamp;
-if ($render_only) {
-	exit 0 unless -e $notes_file;
-	# The change time, because a deploy sets it whatever date the build gave the file.
-	exit 0 if -e "$dir/singapore-policy-actionables.txt" && (stat $notes_file)[10] <= (stat "$dir/singapore-policy-actionables.txt")[9];
-}
+exit 0 if $render_only && should_skip_render($notes_file, "$dir/singapore-policy-actionables.txt");
+
 my $notes_text = slurp($notes_file);
 confine($dir);
 mkdir $cache unless -d $cache;
@@ -369,7 +398,8 @@ my $fetched_texts = $render_only ? {} : fetch_sources(\@sources);
 fetched();
 
 my ($working, $reach_fetched, $copies, $collected) = collect_items(\@sources, $fetched_texts, $render_only);
-die "sg-update: only $working of " . scalar(@sources) . " sources worked, the old pages stay\n" if !$render_only && $working * 2 < @sources;
+die "sg-update: only $working of " . scalar(@sources) . " sources worked, the old pages stay\n"
+	if !$render_only && $working * 2 < @sources;
 unless ($render_only) {
 	prune($cache, %$copies, fetched => 1);
 	publish($stamp, '');
@@ -377,18 +407,7 @@ unless ($render_only) {
 
 # The fetch time is the clock, so the same saved copies and notes always give the same pages.
 my $now = (stat $stamp)[9];
-my $notes = read_notes($notes_text);
-my @items = grep { $_->{date} <= $now } @$collected;
-$_->{kind} = kind_of($_) for @items;
-# An open consultation stays listed for longer than other documents.
-@items = grep { $_->{date} > $now - (still_open($_) ? $open_window : $window) } @items;
-rank($_, $now, $notes) for @items;
-@items = sort { $b->{score} <=> $a->{score} || $b->{date} <=> $a->{date} || $a->{id} cmp $b->{id} } @items;
+my @items = rank_window($collected, $now, read_notes($notes_text));
 die "sg-update: no documents in the window, the old pages stay\n" unless @items;
 
-my @top = @items > $page_items ? @items[0 .. $page_items - 1] : @items;
-my @listed = @items > $text_items ? @items[0 .. $text_items - 1] : @items;
-publish("$dir/singapore-policy-actionables.html", render_page($now, @top));
-publish("$dir/singapore-policy-actionables.xml", render_rss($now, @top));
-publish("$dir/singapore-policy-actionables.txt", render_text($now, $reach_fetched, @listed));
-write_manifest($dir, time);
+publish_outputs($now, $reach_fetched, @items);
