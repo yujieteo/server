@@ -384,17 +384,17 @@ sub read_bets {
 	}
 	return @bets;
 }
-my @bets = read_bets($bets_text);
-die "feed-update: no bet ledger at $bets_file, the old page stays\n" unless $bets_text =~ /^id\t/;
-
 # Hourly, for a bet whose item is still in its feed: is the quote still in the text? Spaces are ignored,
 # because a feed and an API lay out the same text differently.
-my %live = map { $_->{link} => $_ } values %$forecasters_seen;
-for my $bet (@bets) {
-	my $item = $live{$bet->{url}} or next;
-	(my $quote = $bet->{quote}) =~ s/\s+//g;
-	(my $body = $item->{body}) =~ s/\s+//g;
-	$bet->{live} = index($body, $quote) >= 0 ? 'present' : 'missing';
+sub check_live_quotes {
+	my ($bets, $forecasters_seen) = @_;
+	my %live = map { $_->{link} => $_ } values %$forecasters_seen;
+	for my $bet (@$bets) {
+		my $item = $live{$bet->{url}} or next;
+		(my $quote = $bet->{quote}) =~ s/\s+//g;
+		(my $body = $item->{body}) =~ s/\s+//g;
+		$bet->{live} = index($body, $quote) >= 0 ? 'present' : 'missing';
+	}
 }
 
 # New items that may make or revise a claim, for an agent to record or pass over: a stated chance, a
@@ -408,20 +408,28 @@ my $claim_rule = qr/\bI\s+(?:confidently\s+)?(?:predict|forecast)\b
 	|\b\d{1,3}(?:\.\d+)?\s?%\s+(?:chance|probability|likely|likelihood|odds|confiden\w*|sure|certain)\b
 	|\b(?:chance|probability|likelihood|odds|credence|confiden\w*)\s+(?:of\s+|is\s+|at\s+|that\s+[^.?!]{0,60}?)?(?:about\s+|around\s+|roughly\s+|maybe\s+)?\d{1,3}(?:\.\d+)?\s?%
 	|\b\d{1,3}\s?(?:to|:)\s?\d{1,3}\s+odds\b|\bodds\s+(?:of|are|at)\s+\d{1,3}\s?(?:to|:)\s?\d{1,3}\b/xi;
-my %recorded = map { $_->{url} => 1 } @bets;
-my @candidates;
-for my $item (sort { $b->{date} <=> $a->{date} || $a->{id} cmp $b->{id} } values %$forecasters_seen) {
-	next if $recorded{$item->{link}};
-	my $match = '';
+
+sub candidate_match {
+	my ($item) = @_;
 	if ($item->{body} =~ $claim_rule) {
 		my $at = $-[0] > 150 ? $-[0] - 150 : 0;
-		$match = substr($item->{body}, $at, 400);
+		my $match = substr($item->{body}, $at, 400);
 		$match =~ s/^[\x80-\xbf]+//;
-		$match = excerpt($match, 300);
-	} elsif ($item->{market}) {
-		$match = 'links a market';
+		return excerpt($match, 300);
 	}
-	push @candidates, { %$item, match => $match } if $match ne '';
+	return $item->{market} ? 'links a market' : '';
+}
+
+sub find_candidates {
+	my ($forecasters_seen, $bets) = @_;
+	my %recorded = map { $_->{url} => 1 } @$bets;
+	my @candidates;
+	for my $item (sort { $b->{date} <=> $a->{date} || $a->{id} cmp $b->{id} } values %$forecasters_seen) {
+		next if $recorded{$item->{link}};
+		my $match = candidate_match($item);
+		push @candidates, { %$item, match => $match } if $match ne '';
+	}
+	return @candidates;
 }
 
 sub percent {
@@ -441,59 +449,79 @@ sub anchor {
 }
 
 # Settlements and scored forecasts are separate: a repeated bet is still kept in the ledger.
-my @people = (@forecasters, map { $_->[0] } @lesswrong);
-my %person = map { $_ => { bets => 0, settled => 0, scored => 0, score => 1 } } @people;
-for my $bet (@bets) {
-	my $p = $person{$bet->{by}} or next;
-	$p->{bets}++;
-	$p->{settled}++ if $bet->{outcome} ne 'open';
-	$p->{scored}++ if $bet->{factor} ne '' && $bet->{outcome} ne 'void' && !$bet->{repeat_of};
-	$p->{score} = $bet->{running_e} if $bet->{running_e} =~ /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/;
+sub tally_people {
+	my ($people, $bets) = @_;
+	my %person = map { $_ => { bets => 0, settled => 0, scored => 0, score => 1 } } @$people;
+	for my $bet (@$bets) {
+		my $p = $person{$bet->{by}} or next;
+		$p->{bets}++;
+		$p->{settled}++ if $bet->{outcome} ne 'open';
+		$p->{scored}++ if $bet->{factor} ne '' && $bet->{outcome} ne 'void' && !$bet->{repeat_of};
+		$p->{score} = $bet->{running_e} if $bet->{running_e} =~ /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/;
+	}
+	return \%person;
+}
+
+sub bet_verdict {
+	my ($bet, $today) = @_;
+	my $verdict;
+	if ($bet->{outcome} eq 'open') {
+		$verdict = $bet->{due} lt $today ? 'Open: the due date has passed and the source has not resolved.' : 'Open.';
+	} elsif ($bet->{outcome} eq 'void') {
+		$verdict = 'Void: the source cancelled or only partly resolved it (' . anchor($bet->{evidence}, $bet->{settled}) . ').';
+	} else {
+		$verdict = 'Resolved ' . escaped(uc($bet->{outcome})) . ' on ' . anchor($bet->{evidence}, $bet->{settled}) . '.';
+		$verdict .= ' Factor against the market: ' . sprintf('%.3g', $bet->{factor})
+			. '. Running score of ' . escaped($bet->{by}) . ': ' . sprintf('%.3g', $bet->{running_e}) . '.'
+			unless $bet->{repeat_of};
+	}
+	if (my $first = $bet->{repeat_of}) {
+		$verdict .= qq{ Not scored separately: uses the same recorded market as <a href="#bet-$first">bet $first</a>.};
+	}
+	return $verdict;
+}
+
+sub live_quote_note {
+	my ($bet, $built) = @_;
+	return '' unless defined $bet->{live};
+	return $bet->{live} eq 'present'
+		? " Still in its feed at $built, and the quote is still there."
+		: " Still in its feed at $built, but the quote is no longer in the text.";
+}
+
+sub render_bet_card {
+	my ($bet, $built, $today) = @_;
+	my $id = $bet->{id};
+	my $snapshot = $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)} ? "$1-$2-$3" : '';
+	my $view = $bet->{p} ne '' ? 'Stated chance of YES: ' . percent($bet->{p}) : 'Takes the ' . escaped(uc($bet->{side})) . ' side, with no stated chance';
+	my $edited = $bet->{edited} ne '' ? ' The site reports an edit on ' . escaped($bet->{edited}) . '.' : '';
+	my $live = live_quote_note($bet, $built);
+	my $verdict = bet_verdict($bet, $today);
+	my $revises = $bet->{revises} =~ /^[0-9a-f]{8}$/ ? qq{ Revises <a href="#bet-$bet->{revises}">bet $bet->{revises}</a>.} : '';
+	my $correction = $bet->{correction} ne '' ? '<p>Correction: ' . escaped($bet->{correction}) . '</p>' : '';
+	my $by = escaped($bet->{by});
+	return qq{<li id="bet-$id"><h3>} . escaped($bet->{claim}) . qq{</h3>\n}
+		. '<p class="quote">“' . escaped($bet->{quote}) . "” — $by, " . anchor($bet->{url}, stamp($bet->{made})) . "</p>\n"
+		. "<p>$view. Market price that day: " . anchor($bet->{market}, percent($bet->{price})) . ' at ' . stamp($bet->{price_at}) . ".</p>\n"
+		. '<p>Fermi check: ' . anchor($bet->{fermi_url}, $bet->{fermi}) . "</p>\n"
+		. '<p>Settled only by ' . anchor($bet->{source}, 'the market\'s own resolution') . ', due ' . escaped($bet->{due}) . ". $verdict$revises</p>\n$correction"
+		. '<p>Text: ' . anchor($bet->{archive}, "archive.org snapshot $snapshot") . ', SHA-256 <code>' . escaped(substr($bet->{sha256}, 0, 16)) . "…</code>.$edited$live"
+		. qq{ <a href="mailto:$contact?subject=Dispute%20of%20bet%20$id">Dispute this</a></p></li>\n};
 }
 
 sub render_bets {
-	my ($now, @list) = @_;
+	my ($now, $people, $person, @list) = @_;
 	my $built = strftime('%d %b %Y, %H:%M UTC', gmtime $now);
 	my $today = strftime('%Y-%m-%d', gmtime $now);
 	my $rows = '';
-	for my $name (sort { $person{$b}{bets} <=> $person{$a}{bets} || lc $a cmp lc $b } grep { $person{$_}{bets} } @people) {
-		my $p = $person{$name};
+	for my $name (sort { $person->{$b}{bets} <=> $person->{$a}{bets} || lc $a cmp lc $b } grep { $person->{$_}{bets} } @$people) {
+		my $p = $person->{$name};
 		my $score = $p->{scored} ? sprintf('%.3g', $p->{score}) : '';
 		$rows .= '<tr><td>' . escaped($name) . "</td><td>$p->{bets}</td><td>$p->{settled}</td><td>$p->{scored}</td><td>$score</td></tr>\n";
 	}
-	my @none = sort { lc $a cmp lc $b } grep { !$person{$_}{bets} } @people;
+	my @none = sort { lc $a cmp lc $b } grep { !$person->{$_}{bets} } @$people;
 	my $none = @none ? '<p>No priced bet yet: ' . join(', ', map { escaped($_) } @none) . '.</p>' : '';
-	my $cards = '';
-	for my $bet (reverse @list) {
-		my $id = $bet->{id};
-		my ($snapshot) = $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)};
-		$snapshot = $snapshot ? join('-', $bet->{archive} =~ m{/web/(\d{4})(\d\d)(\d\d)}) : '';
-		my $view = $bet->{p} ne '' ? 'Stated chance of YES: ' . percent($bet->{p}) : 'Takes the ' . escaped(uc($bet->{side})) . ' side, with no stated chance';
-		my $edited = $bet->{edited} ne '' ? ' The site reports an edit on ' . escaped($bet->{edited}) . '.' : '';
-		my $live = !defined $bet->{live} ? '' : $bet->{live} eq 'present' ? " Still in its feed at $built, and the quote is still there." : " Still in its feed at $built, but the quote is no longer in the text.";
-		my $verdict;
-		if ($bet->{outcome} eq 'open') {
-			$verdict = $bet->{due} lt $today ? "Open: the due date has passed and the source has not resolved." : 'Open.';
-		} elsif ($bet->{outcome} eq 'void') {
-			$verdict = 'Void: the source cancelled or only partly resolved it (' . anchor($bet->{evidence}, $bet->{settled}) . ').';
-		} else {
-			$verdict = 'Resolved ' . escaped(uc($bet->{outcome})) . ' on ' . anchor($bet->{evidence}, $bet->{settled}) . '.';
-			$verdict .= ' Factor against the market: ' . sprintf('%.3g', $bet->{factor}) . '. Running score of ' . escaped($bet->{by}) . ': ' . sprintf('%.3g', $bet->{running_e}) . '.' unless $bet->{repeat_of};
-		}
-		if (my $first = $bet->{repeat_of}) {
-			$verdict .= qq{ Not scored separately: uses the same recorded market as <a href="#bet-$first">bet $first</a>.};
-		}
-		my $revises = $bet->{revises} =~ /^[0-9a-f]{8}$/ ? qq{ Revises <a href="#bet-$bet->{revises}">bet $bet->{revises}</a>.} : '';
-		my $correction = $bet->{correction} ne '' ? '<p>Correction: ' . escaped($bet->{correction}) . '</p>' : '';
-		my $by = escaped($bet->{by});
-		$cards .= qq{<li id="bet-$id"><h3>} . escaped($bet->{claim}) . qq{</h3>\n}
-			. '<p class="quote">“' . escaped($bet->{quote}) . "” — $by, " . anchor($bet->{url}, stamp($bet->{made})) . "</p>\n"
-			. "<p>$view. Market price that day: " . anchor($bet->{market}, percent($bet->{price})) . ' at ' . stamp($bet->{price_at}) . ".</p>\n"
-			. '<p>Fermi check: ' . anchor($bet->{fermi_url}, $bet->{fermi}) . "</p>\n"
-			. '<p>Settled only by ' . anchor($bet->{source}, 'the market\'s own resolution') . ', due ' . escaped($bet->{due}) . ". $verdict$revises</p>\n$correction"
-			. '<p>Text: ' . anchor($bet->{archive}, "archive.org snapshot $snapshot") . ', SHA-256 <code>' . escaped(substr($bet->{sha256}, 0, 16)) . "…</code>.$edited$live"
-			. qq{ <a href="mailto:$contact?subject=Dispute%20of%20bet%20$id">Dispute this</a></p></li>\n};
-	}
+	my $cards = join '', map { render_bet_card($_, $built, $today) } reverse @list;
 	$cards = '<p class="muted">No bets are recorded yet.</p>' if $cards eq '';
 	my $description = escaped($forecasters_about);
 	my $count = @list;
@@ -537,28 +565,52 @@ $cards</ol></article></main>
 EOF
 }
 
-# The feed carries a bet when it is made and again when it is settled.
-my @feed_items;
-for my $bet (@bets) {
-	my $made = epoch($bet->{made}) // next;
-	my $title = "$bet->{by}: $bet->{claim}";
-	my $view = $bet->{p} ne '' ? 'stated ' . percent($bet->{p}) : "takes $bet->{side}";
-	my $link = "$site/forecasters.html#bet-$bet->{id}";
-	push @feed_items, { link => $link, guid => "bet-$bet->{id}", title => $title, date => $made, label => "“$bet->{quote}” Market " . percent($bet->{price}) . ", $view. Due $bet->{due}." };
-	my $repeat = $bet->{repeat_of} ? "Not scored separately: uses the same recorded market as bet $bet->{repeat_of}." : '';
-	$feed_items[-1]{label} .= " $repeat" if $repeat ne '';
-	if ($bet->{outcome} ne 'open' && $bet->{settled} =~ /^\d{4}-\d\d-\d\d$/) {
-		my $label = $bet->{outcome} eq 'void' ? 'Void: no change to the running score.' . ($repeat ne '' ? " $repeat" : '')
-			: $repeat ne '' ? $repeat
-			: "Factor against the market: $bet->{factor}. Running score of $bet->{by}: $bet->{running_e}.";
-		push @feed_items, { link => $link, guid => "bet-$bet->{id}-$bet->{outcome}", title => "Settled $bet->{outcome}: $title", date => epoch("$bet->{settled}T00:00:00Z"), label => $label };
+sub settled_bet_label {
+	my ($bet, $repeat) = @_;
+	if ($bet->{outcome} eq 'void') {
+		return 'Void: no change to the running score.' . ($repeat ne '' ? " $repeat" : '');
 	}
+	return $repeat if $repeat ne '';
+	return "Factor against the market: $bet->{factor}. Running score of $bet->{by}: $bet->{running_e}.";
 }
-@feed_items = sort { $b->{date} <=> $a->{date} || $a->{guid} cmp $b->{guid} } @feed_items;
-splice @feed_items, $forecasters_max_items if @feed_items > $forecasters_max_items;
+
+# The feed carries a bet when it is made and again when it is settled.
+sub bet_feed_items {
+	my (@bets) = @_;
+	my @items;
+	for my $bet (@bets) {
+		my $made = epoch($bet->{made}) // next;
+		my $title = "$bet->{by}: $bet->{claim}";
+		my $view = $bet->{p} ne '' ? 'stated ' . percent($bet->{p}) : "takes $bet->{side}";
+		my $link = "$site/forecasters.html#bet-$bet->{id}";
+		my $repeat = $bet->{repeat_of} ? "Not scored separately: uses the same recorded market as bet $bet->{repeat_of}." : '';
+		my $label = "“$bet->{quote}” Market " . percent($bet->{price}) . ", $view. Due $bet->{due}.";
+		$label .= " $repeat" if $repeat ne '';
+		push @items, { link => $link, guid => "bet-$bet->{id}", title => $title, date => $made, label => $label };
+		next unless $bet->{outcome} ne 'open' && $bet->{settled} =~ /^\d{4}-\d\d-\d\d$/;
+		push @items, {
+			link => $link,
+			guid => "bet-$bet->{id}-$bet->{outcome}",
+			title => "Settled $bet->{outcome}: $title",
+			date => epoch("$bet->{settled}T00:00:00Z"),
+			label => settled_bet_label($bet, $repeat),
+		};
+	}
+	@items = sort { $b->{date} <=> $a->{date} || $a->{guid} cmp $b->{guid} } @items;
+	splice @items, $forecasters_max_items if @items > $forecasters_max_items;
+	return @items;
+}
+
+my @bets = read_bets($bets_text);
+die "feed-update: no bet ledger at $bets_file, the old page stays\n" unless $bets_text =~ /^id\t/;
+check_live_quotes(\@bets, $forecasters_seen);
+my @candidates = find_candidates($forecasters_seen, \@bets);
+my @people = (@forecasters, map { $_->[0] } @lesswrong);
+my $person = tally_people(\@people, \@bets);
+my @feed_items = bet_feed_items(@bets);
 
 my %forecasters = (id => 'forecasters', xml => 'forecasters.xml', about => $forecasters_about);
-publish("$folder/forecasters.html", render_bets($now, @bets));
+publish("$folder/forecasters.html", render_bets($now, \@people, $person, @bets));
 publish("$folder/forecasters.xml", render($now, \%forecasters, @feed_items));
 my $queue = strftime('%Y-%m-%d %H:%M UTC', gmtime $now);
 my $text = "# New items by the 40 ranked forecasters that may make or revise a checkable claim and are not in the bet ledger yet. Built $queue.\n"
