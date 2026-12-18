@@ -1,17 +1,20 @@
 #!/bin/sh
 set -eu
+umask 022
 d=/var/unbound/etc
+tmp=$(mktemp -d "${d}/.blocklist.XXXXXX")
+trap 'rm -rf -- "${tmp}"' EXIT HUP INT TERM
 # StevenBlack has hosts lines. HaGeZi Multi Pro has one name on each line.
 n=0
 for u in https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
 	https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt; do
 	n=$((n + 1))
-	ftp -w 20 -MVo $d/list$n.new "$u"
-	[ "$(wc -l < $d/list$n.new)" -gt 50000 ] || { echo "$u is too short, blocklist not changed"; exit 1; }
+	(ulimit -f 65536; ftp -w 20 -MVo "${tmp}/list${n}.new" "$u")
+	[ "$(wc -l < "${tmp}/list${n}.new")" -gt 50000 ] || { echo "$u is too short, blocklist not changed"; exit 1; }
 done
 # A blocked name takes its subdomains with it, so a name under another blocked name is left out.
 # A name in $d/allowlist resolves as normal, and so do its subdomains.
-awk -v allow=$d/allowlist '
+awk -v allow="$d/allowlist" '
 function ok(name) { return name ~ /^[a-z0-9_-]+(\.[a-z0-9_-]+)*\.([a-z]+|xn--[a-z0-9]+)$/ }
 function covered(name,    i) {
 	if (name in pass) return 1
@@ -22,6 +25,9 @@ function covered(name,    i) {
 	return 0
 }
 BEGIN {
+	pass["teoyujie.org"] = 1
+	pass["openbsd.org"] = 1
+	pass["letsencrypt.org"] = 1
 	while ((getline name < allow) > 0) {
 		sub(/[ \t\r].*/, "", name)
 		if (ok(name)) pass[name] = 1
@@ -32,11 +38,11 @@ ok(name) { block[name] = 1 }
 END {
 	for (name in block) if (!covered(name)) print "local-zone: \"" name ".\" always_nxdomain"
 	for (name in pass) print "local-zone: \"" name ".\" always_transparent"
-}' $d/list1.new $d/list2.new | sort > $d/blocklist.new
-[ "$(wc -l < $d/blocklist.new)" -gt 100000 ] || { echo "blocklist too short, not changed"; exit 1; }
+}' "${tmp}/list1.new" "${tmp}/list2.new" | sort > "${tmp}/blocklist.new"
+[ "$(wc -l < "${tmp}/blocklist.new")" -gt 100000 ] || { echo "blocklist too short, not changed"; exit 1; }
 # unbound must accept the new list before it replaces the old one.
-sed 's/blocklist\.conf/blocklist.new/' $d/unbound.conf > $d/check.conf
-unbound-checkconf $d/check.conf >/dev/null
-rm $d/check.conf $d/list1.new $d/list2.new
-mv $d/blocklist.new $d/blocklist.conf
+sed "s#${d}/blocklist\\.conf#${tmp}/blocklist.new#" "$d/unbound.conf" > "${tmp}/check.conf"
+unbound-checkconf "${tmp}/check.conf" >/dev/null
+chmod 644 "${tmp}/blocklist.new"
+mv "${tmp}/blocklist.new" "$d/blocklist.conf"
 unbound-control -q reload

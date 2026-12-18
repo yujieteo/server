@@ -14,6 +14,8 @@ open my $null, '>', '/dev/null' or die "$job: /dev/null: $!\n";
 
 our $ftp_bin = '/usr/bin/ftp';
 our $max_fetch_bytes = 10 << 20;
+our $max_total_fetch_bytes = 64 << 20;
+my $total_fetched_bytes = 0;
 
 # A job reads text from outside, so it gets the least it needs: its own folder,
 # and ftp to fetch with. The promises come from ktrace runs of the jobs.
@@ -26,6 +28,7 @@ sub confine {
 # Called after the last fetch and before any parsing: from here the job can run no program.
 sub fetched {
 	pledge(qw(rpath wpath cpath flock)) or die "$job: pledge: $!\n";
+	alarm 120;
 }
 
 sub slurp {
@@ -140,13 +143,15 @@ sub write_manifest {
 # Caps response size and total duration so a hostile or stalled upstream cannot exhaust RAM or hang cron.
 sub fetch_url {
 	my ($url, $wait, $timeout) = @_;
+	return '' unless defined $url && $url =~ m{^https://\S+$};
+	return '' if $total_fetched_bytes >= $max_total_fetch_bytes;
 	$wait ||= 20;
 	$timeout ||= $wait * 3;
 	my $pid = open my $out, '-|';
 	die "$job: fork: $!\n" unless defined $pid;
 	if (!$pid) {
 		open STDERR, '>&', $null;
-		exec $ftp_bin, '-MV', '-w', $wait, '-U', 'teoyujie-feed/1.0', '-o', '-', $url;
+		exec $ftp_bin, '-MV', '-w', $wait, '-U', 'teoyujie-feed/1.0', '-o', '-', '--', $url;
 		exit 127;
 	}
 	binmode $out;
@@ -157,7 +162,7 @@ sub fetch_url {
 		while (1) {
 			my $got = read $out, my $chunk, 65536;
 			last if !defined $got || $got == 0;
-			if (length($text) + $got > $max_fetch_bytes) {
+			if (length($text) + $got > $max_fetch_bytes || $total_fetched_bytes + length($text) + $got > $max_total_fetch_bytes) {
 				$aborted = 1;
 				last;
 			}
@@ -173,7 +178,11 @@ sub fetch_url {
 		return '';
 	}
 	close $out;
-	return $? == 0 ? $text : '';
+	if ($? == 0) {
+		$total_fetched_bytes += length $text;
+		return $text;
+	}
+	return '';
 }
 
 # Reads notes that agents wrote, from the text of a file the site deploy brings.

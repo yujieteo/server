@@ -31,7 +31,7 @@ find www -type f > "${w}/www"
 while read -r f; do put 644 "${f}" "/var/www/htdocs/server/${f#www/}"; done < "${w}/www"
 while read -r mode source target; do put "${mode}" "etc/${source}" "${target}"; done <<EOF
 600 pf.conf /etc/pf.conf
-644 doas.conf /etc/doas.conf
+600 doas.conf /etc/doas.conf
 644 sysctl.conf /etc/sysctl.conf
 644 sshd_config /etc/ssh/sshd_config
 644 httpd.conf /etc/httpd.conf
@@ -41,13 +41,15 @@ while read -r mode source target; do put "${mode}" "etc/${source}" "${target}"; 
 644 unbound.conf /var/unbound/etc/unbound.conf
 644 crontab /etc/crontab
 640 hostname.vio0 /etc/hostname.vio0
+644 dhcpleased.conf /etc/dhcpleased.conf
+644 resolv.conf /etc/resolv.conf
 EOF
 echo "${d}" | gen 644 /etc/myname
-printf '%s\n' "${ADMIN_KEY}" | sed '/^[[:space:]]*$/d; s#^[[:space:]]*#from="10.8.0.0/24" #' | gen 644 "/home/${ADMIN_USER}/.ssh/authorized_keys"
-[ -s "${t}/home/${ADMIN_USER}/.ssh/authorized_keys" ] || { echo 'local.conf needs ADMIN_KEY' >&2; exit 1; }
+printf '%s\n' "${ADMIN_KEY}" | sed '/^[[:space:]]*$/d; s#^[[:space:]]*#from="10.8.0.0/24" #' | gen 644 "/etc/ssh/authorized_keys/${ADMIN_USER}"
+[ -s "${t}/etc/ssh/authorized_keys/${ADMIN_USER}" ] || { echo 'local.conf needs ADMIN_KEY' >&2; exit 1; }
 deploy_key=$(printf '%s\n' "${DEPLOY_KEY}" | sed '/^[[:space:]]*$/d; q')
 [ -n "${deploy_key}" ] || { echo 'local.conf needs DEPLOY_KEY' >&2; exit 1; }
-echo "from=\"10.8.0.0/24\",restrict,command=\"/usr/local/sbin/deploy-only\" ${deploy_key}" | gen 644 /home/deploy/.ssh/authorized_keys
+echo "from=\"10.8.0.0/24\",restrict,command=\"/usr/local/sbin/deploy-only\" ${deploy_key}" | gen 644 /etc/ssh/authorized_keys/deploy
 for a in contact postmaster ${ALIASES-}; do echo "${a}@${d} ${FORWARD_TO}"; done | gen 644 /etc/mail/virtual
 {
 	sed '/^# BEGIN teoyujie.org/,/^# END teoyujie.org/d' /etc/mail/aliases
@@ -71,7 +73,7 @@ for a in contact postmaster ${ALIASES-}; do echo "${a}@${d} ${FORWARD_TO}"; done
 		echo "wgpeer ${pub} wgaip ${ip}/32${psk:+ wgpsk ${psk}} wgdescr ${name}"
 	done
 	echo up
-} | gen 640 /etc/hostname.wg0
+} | gen 600 /etc/hostname.wg0
 
 # The diff. Each differing file goes on the list that the copy and the service actions read.
 (cd "${t}" && find . -type f) | sed 's/^\.//' | sort > "${w}/files"
@@ -126,6 +128,7 @@ ensure "doas password of ${ADMIN_USER}" "grep -q '^${ADMIN_USER}:[^*]' /etc/mast
 ensure 'user deploy' 'id deploy' 'useradd -m -s /bin/sh deploy'
 ensure 'user _feed' 'id _feed' 'useradd -d /var/empty -s /sbin/nologin -c "Feed jobs" _feed'
 ensure 'package opensmtpd-filter-dkimsign' "pkg_info -qe 'opensmtpd-filter-dkimsign-*'" 'pkg_add -I opensmtpd-filter-dkimsign'
+folder root 755 /etc/ssh/authorized_keys
 folder "${ADMIN_USER}" 700 "/home/${ADMIN_USER}/.ssh"
 folder root 755 /home/deploy/.ssh
 folder deploy 755 /var/www/web
@@ -142,7 +145,7 @@ ensure 'TLS key and a one-day certificate for Lattice, which acme-client replace
 ensure 'SRS key' '[ -e /etc/mail/srs.conf ]' '(umask 077; echo "srs key $(openssl rand -hex 32)" > /etc/mail/srs.conf)'
 ensure 'DKIM key' "[ -e ${dkim_key} ]" "(umask 077; openssl genrsa -out ${dkim_key} 2048 2> /dev/null) && chown _dkimsign ${dkim_key}"
 ensure 'empty DNS blocklist' '[ -e /var/unbound/etc/blocklist.conf ]' 'install -m 644 /dev/null /var/unbound/etc/blocklist.conf'
-ensure 'DNSSEC root key' '[ -e /var/unbound/db/root.key ]' 'unbound-anchor; chown _unbound /var/unbound/db/root.key'
+ensure 'DNSSEC root key' '[ -e /var/unbound/db/root.key ]' 'unbound-anchor || [ -s /var/unbound/db/root.key ]; chown _unbound /var/unbound/db/root.key'
 ensure 'httpd, relayd, smtpd and unbound start at boot' '[ "$(rcctl ls on | grep -cxE "httpd|relayd|smtpd|unbound")" -eq 4 ]' 'rcctl enable httpd relayd smtpd unbound'
 ensure 'process accounting on: it marks a program that breaks its pledge or its unveil' 'rcctl ls on | grep -qx accounting' 'rcctl enable accounting && accton /var/account/acct'
 
@@ -180,7 +183,7 @@ grep '^/' "${w}/changed" > "${pending}" || :
 # The copy. mkdir -p leaves a folder that is already there as it is; install -D would reset its mode.
 while read -r f; do
 	case ${f} in
-	/*) if [ -e "${t}${f}" ]; then mkdir -p "${f%/*}"; install -m "$(stat -f %Lp "${t}${f}")" "${t}${f}" "${f}"; else rm -f "${f}"; fi ;;
+	/*) if [ -e "${t}${f}" ]; then mkdir -p "${f%/*}"; install -S -m "$(stat -f %Lp "${t}${f}")" "${t}${f}" "${f}"; else rm -f "${f}"; fi ;;
 	*) ;;
 	esac
 done < "${w}/changed"
@@ -195,8 +198,9 @@ while read -r paths action; do
 	if grep -qE "^(${paths})" "${w}/changed"; then eval "${action}"; fi
 done <<EOF
 /etc/myname hostname ${d}
-/etc/sysctl.conf sysctl -q \$(grep -v '^#' /etc/sysctl.conf)
+/etc/sysctl.conf sysctl -q \$(grep -vE '^[[:space:]]*(#|\$)' /etc/sysctl.conf)
 /etc/pf.conf pfctl -f /etc/pf.conf
+/etc/dhcpleased.conf rcctl restart dhcpleased
 /etc/hostname.vio0 sh /etc/netstart vio0
 /etc/ssh/ rcctl restart sshd
 /etc/syslog.conf|/usr/local/sbin/ssh-alert rcctl restart syslogd

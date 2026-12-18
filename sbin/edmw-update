@@ -50,7 +50,7 @@ $blocked = qr/\b(?:$blocked)\b/i;
 
 sub text {
 	my ($html) = @_;
-	1 while $html =~ s/<blockquote\b(?:(?!<blockquote\b).)*?<\/blockquote>/ /gis;
+	for (1 .. 16) { last unless $html =~ s/<blockquote\b(?:(?!<blockquote\b).)*?<\/blockquote>/ /gis; }
 	$html =~ s/<(script|style|iframe)\b.*?<\/\1>/ /gis;
 	$html =~ s/<\/?(?:p|br|div|li)\b[^>]*>/ /gi;
 	$html =~ s/<[^>]*>//g;

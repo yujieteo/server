@@ -6,7 +6,7 @@
 ~	*	*	*	*	root	acme-client lattice.teoyujie.org && relayd -n >/dev/null && rcctl reload relayd >/dev/null
 15	20	*	*	*	root	/usr/local/sbin/blocklist-update
 */10	*	*	*	*	root	pfctl -q -t flood -T expire 900
-0	4	*	*	*	root	find /var/www/files/f -mindepth 1 -maxdepth 1 -mtime +30 -exec sh -c 'for folder do [ -f "$folder/.keep" ] || rm -rf -- "$folder"; done' sh {} +
+0	4	*	*	*	root	find /var/www/files/f -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec sh -c 'for folder do name=${folder##*/}; case "$name" in *[!0-9a-f]*) continue ;; esac; [ "${#name}" -eq 32 ] || continue; [ -f "$folder/.keep" ] || rm -rf -- "$folder"; done' sh {} +
 ~	*	*	*	*	_feed	-s /usr/local/sbin/feed-update
 ~	*	*	*	*	_feed	-s /usr/local/sbin/edmw-update
 20	*/6	*	*	*	_feed	-s /usr/local/sbin/forum-update

@@ -49,7 +49,7 @@ jobs:
           gh() { nix shell nixpkgs#gh -c gh "$@"; }
           title='The outside watch failed'
           { echo "${RUN}"; echo; echo '```'; grep -E '^(FAIL|SKIP)' "${RUNNER_TEMP}/outside.txt" || echo 'The job failed before any check ran.'; echo '```'; } > "${RUNNER_TEMP}/body.md"
-          n=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          n=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\" author:app/github-actions" --json number --jq '.[0].number // empty')
           if [ -n "${n}" ]; then
             gh issue comment "${n}" --repo "${GITHUB_REPOSITORY}" --body-file "${RUNNER_TEMP}/body.md"
           else
@@ -64,5 +64,5 @@ jobs:
         run: |
           gh() { nix shell nixpkgs#gh -c gh "$@"; }
           title='The outside watch failed'
-          n=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          n=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\" author:app/github-actions" --json number --jq '.[0].number // empty')
           [ -z "${n}" ] || gh issue close "${n}" --repo "${GITHUB_REPOSITORY}" --comment "Every check passed again: ${RUN}"

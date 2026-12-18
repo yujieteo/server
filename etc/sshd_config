@@ -1,17 +1,30 @@
+ListenAddress 10.8.0.1
+AddressFamily inet
 PermitRootLogin no
 AuthenticationMethods publickey
-AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u
 AllowGroups wheel deploy
 AllowTcpForwarding no
 AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+MaxAuthTries 3
+LoginGraceTime 30
+PerSourceMaxStartups 3
 
-# Require post-quantum hybrid key exchange and 256-bit AEAD ciphers (NSA PP-26-4956).
+# Require post-quantum hybrid key exchange, PQC/Ed25519 keys, and 256-bit AEAD ciphers (NSA PP-26-4956).
 # Prevents silent downgrades by client defaults such as macOS /etc/ssh/crypto.conf (^ecdh-sha2-nistp256).
+HostKeyAlgorithms ssh-mldsa44-ed25519,ssh-ed25519
+PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,ssh-ed25519,sk-ssh-ed25519@openssh.com
 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
 Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
 
 # The deploy key already forces this command. This holds even if that key file changes.
 Match User deploy
 	ForceCommand /usr/local/sbin/deploy-only
+	DisableForwarding yes
 	PermitTTY no
 	PermitUserRC no

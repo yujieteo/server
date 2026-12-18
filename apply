@@ -21,11 +21,15 @@ server-stage.*) ;;
 *) echo 'Bad stage path; nothing ran.' >&2; exit 1 ;;
 esac
 status=0
+keep_stage=0
+cleanup() {
+	[ "${keep_stage}" -eq 1 ] || ssh "${host}" "rm -rf ${stage}" 2>/dev/null || :
+}
+trap cleanup EXIT HUP INT TERM
 ssh -t "${host}" "${doas} sh ${stage}/${run}" || status=$?
 # Status 3: the WireGuard peers would change. The stage stays, for the console.
 if [ "${status}" -eq 3 ]; then
-	echo "On the console of the server, run: doas sh ~/${stage}/install.sh"
-else
-	ssh "${host}" "rm -rf ${stage}"
+	keep_stage=1
+	echo "On the console of the server, run: doas sh ~/${stage}/install.sh && rm -rf ~/${stage}"
 fi
 exit "${status}"

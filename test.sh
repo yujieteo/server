@@ -217,7 +217,8 @@ t "sshd: KexAlgorithms requires post-quantum hybrid" sh -c "sshd -T | grep -qix 
 t "sshd: Ciphers requires 256-bit AEAD" sh -c "sshd -T | grep -qix 'ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com'"
 t "sshd: deploy runs only deploy-only" sh -c "sshd -T -C user=deploy,host=x,addr=10.8.0.2 | grep -qix 'forcecommand /usr/local/sbin/deploy-only'"
 t "sshd: deploy gets no forwarding, terminal or rc file" is_eq 4 sh -c "sshd -T -C user=deploy,host=x,addr=10.8.0.2 | grep -ciE '^(allowtcpforwarding|allowagentforwarding|permittty|permituserrc) no$'"
-t "admin keys: VPN only" not grep -qv '^from="10.8.0.0/24" ssh-' "/home/${ADMIN_USER:?}/.ssh/authorized_keys"
+t "sshd: streamlocal forwarding disabled" sh -c "sshd -T | grep -qix 'allowstreamlocalforwarding no'"
+t "admin keys: VPN only" not grep -qv '^from="10.8.0.0/24" ssh-' "/etc/ssh/authorized_keys/${ADMIN_USER:?}"
 
 deploy_ssh() {
 	ssh -i "$1" -o StrictHostKeyChecking=accept-new -o BatchMode=yes deploy@10.8.0.1 "$2"
@@ -247,6 +248,7 @@ d=$(openssl rand -hex 16)
 mkdir "/var/www/files/f/${d}" && echo test > "/var/www/files/f/${d}/a.txt"
 t "web: file link" is_eq '200 ' status 443 teoyujie.org "/f/${d}/a.txt"
 t "web: search engines do not index file links" has_header "/f/${d}/a.txt" "X-Robots-Tag: noindex"
+t "web: file links are sandboxed" has_header "/f/${d}/a.txt" "Content-Security-Policy: default-src 'none'; sandbox"
 rm -r "/var/www/files/f/${d}"
 
 # Lattice runs on the desktop, behind relayd. These checks need the desktop on, so they say SKIP when it does not answer.
@@ -353,7 +355,7 @@ t "SSH alert: a user name cannot make a false alert" is_eq 'SSH login from 192.0
 rm -r "${p}"
 
 pf_public_only() {
-	! pfctl -sr | grep '^pass in' | grep -vE '^pass in on egress .*to \(egress\) port = (25|80|443|51820)( |$)|^pass in on egress .*proto [a-z0-9-]*icmp'
+	! pfctl -sr | grep '^pass in' | grep -vE '^pass in on egress .*to \(egress\) port = (25|80|443|51820)( |$)|^pass in on egress .*proto [a-z0-9-]*icmp|^pass in on wg0 '
 }
 blocked_packets() {
 	pfctl -sl | awk '$1 == "outbound" { n += $3 } END { print n + 0 }'

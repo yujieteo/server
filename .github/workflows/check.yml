@@ -25,8 +25,8 @@ defaults:
 
 jobs:
   check:
-    # The owner's self-hosted runner on the NixOS desktop. It is Linux, not OpenBSD,
-    # so the checks that need OpenBSD's own tools stay in install.sh on the server.
+    # The owner's self-hosted runner on the NixOS desktop. Never execute untrusted fork PR code on a home machine.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, desktop]
     # The checks take about a minute. The limit stops a hung job from holding the runner.
     timeout-minutes: 15
