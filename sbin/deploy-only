@@ -15,7 +15,7 @@ trap cleanup EXIT HUP INT TERM
 chmod -R u+rwX "$f.new" "$f.old" 2>/dev/null || :
 rm -rf "$f.new" "$f.old"
 mkdir "$f.new"
-# Bound per-file extraction (100 MiB in 512-byte blocks) and total extracted size (256 MiB) against gzip bombs.
+# Bound per-file extraction (100 MiB in 512-byte blocks) and total extracted size (512 MiB) against gzip bombs.
 (ulimit -f 204800; tar -xzf - -C "$f.new")
 # Make extracted directories traversable before checking for symlinks or special files.
 find "$f.new" -type d -exec chmod u+rwx {} +
@@ -24,8 +24,8 @@ if [ -n "$(find "$f.new" ! -type f ! -type d)" ]; then
 	exit 1
 fi
 size_kb=$(du -sk "$f.new" | awk '{ print $1 }')
-if [ "${size_kb:-0}" -gt 262144 ]; then
-	echo 'deploy: extracted site exceeds 256 MiB limit' >&2
+if [ "${size_kb:-0}" -gt 524288 ]; then
+	echo 'deploy: extracted site exceeds 512 MiB limit' >&2
 	exit 1
 fi
 if [ ! -f "$f.new/index.html" ]; then
