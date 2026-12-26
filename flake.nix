@@ -2,7 +2,7 @@
   description = "Dev and offline-check shell for the teoyujie.org OpenBSD server repo";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   };
 
   outputs = { nixpkgs, ... }:
